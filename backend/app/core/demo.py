@@ -1,5 +1,6 @@
 """Anonymous portfolio workspaces and durable usage admission."""
 import hashlib
+import logging
 import secrets
 import sqlite3
 from collections import Counter
@@ -16,11 +17,13 @@ from fastapi.responses import JSONResponse
 from app.chat.application import execute_application
 from app.chat.llm import ChatError
 from app.core.luna import Allowance, MODEL, active_allowance, reservation
+from app.retrieval.embeddings import EmbeddingError
 from app.retrieval.service import RetrievalError
 from app.retrieval.vectors import VectorError
 
 COOKIE = "aurora_workspace"
 SAMPLES = "shared"
+logger = logging.getLogger(__name__)
 
 
 def demo_settings(settings):
@@ -211,8 +214,17 @@ class Demo:
                        COALESCE(SUM(workflows) FILTER (WHERE ip = ?),0)
                 FROM demo_usage WHERE day = ?
             """, (owner, ip, day)).fetchone()
-            if (daily + amount > ceiling or unresolved or own + workflows > self.settings.demo_session_ai_limit
-                    or network + workflows > self.settings.demo_ip_ai_limit):
+            reasons = []
+            if unresolved:
+                reasons.append("unresolved_usage")
+            if daily + amount > ceiling:
+                reasons.append("daily_budget")
+            if own + workflows > self.settings.demo_session_ai_limit:
+                reasons.append("visitor_limit")
+            if network + workflows > self.settings.demo_ip_ai_limit:
+                reasons.append("network_limit")
+            if reasons:
+                logger.warning("Demo admission denied reasons=%s", ",".join(reasons))
                 raise ChatError(429, "demo_allowance", "The demo AI allowance is unavailable or used up. Search and Evaluation are still available.")
             db.execute("INSERT INTO demo_usage VALUES (?,?,?,?,?,NULL,?)", (attempt, day, owner, ip, amount, workflows))
         return attempt
@@ -220,8 +232,13 @@ class Demo:
     def reconcile(self, attempt, estimate):
         if estimate is not None:
             with self.store.connect() as db:
-                db.execute("UPDATE demo_usage SET actual = ? WHERE id = ? AND reserved >= ?",
-                           (round(estimate * 1_000_000_000), attempt, round(estimate * 1_000_000_000)))
+                actual = round(estimate * 1_000_000_000)
+                changed = db.execute(
+                    "UPDATE demo_usage SET actual = ? WHERE id = ? AND actual IS NULL AND reserved >= ?",
+                    (actual, attempt, actual),
+                ).rowcount
+                if changed != 1:
+                    logger.warning("Demo usage reconciliation did not update an open reservation")
 
     async def answer(self, request, mode, body):
         return (await self.workflows(request, (mode,), body))[mode]
@@ -252,10 +269,16 @@ class Demo:
                 token = active_allowance.set(allowance)
                 try:
                     result, status = await execute_application(mode, request.app.state, scoped)
-                    if status >= 400 or allowance.uncertain:
+                    if status >= 400:
+                        error = result.get("error") or {}
+                        raise ChatError(503, error.get("code", "demo_provider"), "Workflow failed.")
+                    if allowance.uncertain:
                         raise ChatError(503, "demo_provider", "The demo could not complete this answer. Search is still available.")
                     results[mode] = (result, status)
-                except ChatError:
+                except (ChatError, RetrievalError, VectorError, EmbeddingError) as error:
+                    logger.warning("Demo workflow failed mode=%s code=%s usage=%s scoped_documents=%d",
+                                   mode, getattr(error, "code", type(error).__name__),
+                                   "uncertain" if allowance.uncertain else "known", len(scoped.document_ids))
                     results[mode] = ({"detail": "The demo could not complete this answer. Search is still available."}, 503)
                 finally:
                     active_allowance.reset(token)

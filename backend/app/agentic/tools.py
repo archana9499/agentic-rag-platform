@@ -73,7 +73,7 @@ def make_source(row: dict) -> Source:
 
 def make_server(
     store: DocumentStore, retrieval: RetrievalService, scope: frozenset[UUID] | None,
-    top_k: int, threshold: float,
+    top_k: int, threshold: float, *, scoped_search_only: bool = False,
 ) -> FastMCP:
     server = StrictDocumentMCP("Document intelligence", stateless_http=True, json_response=True)
     search_cap = top_k
@@ -82,7 +82,6 @@ def make_server(
         if scope is not None and document_id not in scope:
             raise ToolError("Source not available in this document scope.")
 
-    @server.tool()
     async def search_documents(
         query: Annotated[str, Field(strict=True, min_length=1, max_length=2000)],
         top_k: SearchLimit = top_k,
@@ -116,6 +115,18 @@ def make_server(
                 "truncated": len(text) < len(hit["text"]),
             }))
         return SearchResult(sources=sources, retrieval_ms=result["retrieval_ms"], top_k=top_k)
+
+    if scoped_search_only:
+        @server.tool(name="search_documents")
+        async def search_workspace(
+            query: Annotated[str, Field(strict=True, min_length=1, max_length=2000)],
+        ) -> SearchResult:
+            """Search the selected workspace documents for evidence relevant to the question."""
+            return await search_documents(query)
+
+        return server
+
+    server.tool()(search_documents)
 
     @server.tool()
     async def get_source_chunk(document_id: UUID, page_number: Page, chunk_index: ChunkIndex) -> Source:

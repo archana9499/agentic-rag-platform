@@ -1,4 +1,5 @@
 import json
+import logging
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from time import perf_counter
@@ -12,6 +13,8 @@ from mcp.types import CallToolResult, TextContent
 from app.agentic.tools import DocumentList, SearchResult, Source
 from app.core.config import Settings
 from app.core.observability import Observability, span, traced
+
+logger = logging.getLogger(__name__)
 
 TOOL_OUTPUTS = {
     "search_documents": SearchResult,
@@ -131,6 +134,8 @@ class DocumentConnection(MCPServerStreamableHttp):
             with fail_after(self.settings.agent_tool_timeout_seconds):
                 result = await super().call_tool(tool_name, arguments, meta)
             if result.isError:
+                if self.settings.public_demo:
+                    logger.warning("Demo MCP tool failed tool=%s reason=tool_error", tool_name)
                 return tool_result({"error": "Tool could not complete the request."}, error=True)
             parsed = TOOL_OUTPUTS[tool_name].model_validate(result.structuredContent)
             if isinstance(parsed, SearchResult):
@@ -175,6 +180,8 @@ class DocumentConnection(MCPServerStreamableHttp):
                 event["outcome"] = "timeout"
             return tool_result({"error": "Document tool timed out."}, error=True)
         except Exception:
+            if self.settings.public_demo:
+                logger.warning("Demo MCP tool failed tool=%s reason=invalid_or_unavailable", tool_name)
             return tool_result({"error": "Document tool returned an invalid or unavailable response."}, error=True)
         finally:
             record["latency_ms"] = (perf_counter() - started) * 1000

@@ -1,5 +1,6 @@
 """Wire-level guard for Luna application requests. All amounts are nanodollars."""
 import json
+import logging
 from contextvars import ContextVar
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -18,6 +19,7 @@ OUTPUT_NUSD = 500
 COUNT_FIELDS = frozenset({"model", "input", "instructions", "tools", "text",
                           "reasoning", "tool_choice", "truncation", "parallel_tool_calls"})
 TOOL_NAMES = frozenset({"search_documents", "get_source_chunk", "get_document_page", "list_documents"})
+logger = logging.getLogger(__name__)
 
 
 def reservation(answers, rewrites=0, answer_cap=ANSWER_CAP):
@@ -96,35 +98,44 @@ def prepare(request):
 def counted(response):
     try:
         if response.status_code != 200:
-            raise ValueError()
+            logger.warning("Luna exact count failed HTTP status=%d", response.status_code)
+            raise GateDenied("The exact input count was unavailable.")
         data = response.json()
         count = data["input_tokens"]
         if data["object"] != "response.input_tokens" or type(count) is not int or not 0 < count <= INPUT_CAP:
             raise ValueError()
         return count
     except (KeyError, TypeError, ValueError):
+        logger.warning("Luna exact count missing, invalid, or over limit")
         raise GateDenied("The exact input count was unavailable or exceeded the demo ceiling.") from None
 
 
 def settle(response, allowance, count, cap):
     try:
         if response.status_code != 200:
+            logger.warning("Luna usage unresolved HTTP status=%d", response.status_code)
             return
         data = response.json()
         if data["model"] != MODEL or data.get("service_tier", "default") not in {"default", "standard"}:
+            logger.warning("Luna usage unresolved reason=model_or_tier")
             return
         usage = data["usage"]
         incoming, outgoing = usage["input_tokens"], usage["output_tokens"]
         details = usage["input_tokens_details"]
         cached, writes = details["cached_tokens"], details["cache_write_tokens"]
         if (any(type(value) is not int or value < 0 for value in (incoming, outgoing, cached, writes))
-                or incoming != count or outgoing > cap or cached + writes > incoming
+                or outgoing > cap or cached + writes > incoming
                 or usage.get("total_tokens") != incoming + outgoing):
+            logger.warning("Luna usage unresolved reason=invalid_usage_or_limit")
+            return
+        if incoming != count:
+            logger.warning("Luna usage unresolved reason=exact_count_mismatch")
             return
         breakdown = details.get("cache_write_tokens_details")
         if isinstance(breakdown, dict):
             short, long = breakdown["ttl_30m_tokens"], breakdown["ttl_12h_tokens"]
             if any(type(value) is not int or value < 0 for value in (short, long)) or short + long != writes:
+                logger.warning("Luna usage unresolved reason=cache_write_breakdown")
                 return
         else:
             short, long = 0, writes
@@ -132,7 +143,7 @@ def settle(response, allowance, count, cap):
         allowance.actual += (amount * 11 + 9) // 10
         allowance.uncertain = False
     except (KeyError, TypeError, ValueError):
-        pass
+        logger.warning("Luna usage unresolved reason=missing_or_malformed_metadata")
 
 
 class SyncGate(httpx2.BaseTransport):

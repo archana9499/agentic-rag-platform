@@ -1,24 +1,29 @@
+import json
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from unittest.mock import AsyncMock
 from uuid import UUID
 
 import httpx
+import httpx2
+import openai
 import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 
 from app.chat.llm import ChatError
 from app.core.config import Settings
+from app.core.luna import AsyncGate, MODEL, SyncGate
 from app.main import create_app
 from test_retrieval import FakeModel, FakeQdrant
+from test_luna import counter, message, response as provider_response
 
 ORIGIN = "http://localhost:25180"
 
 
 @pytest.fixture
 def public(tmp_path, monkeypatch):
-    settings = Settings(_env_file=None, storage_dir=tmp_path, public_demo=True, demo_origin=ORIGIN)
+    settings = Settings(_env_file=None, storage_dir=tmp_path, public_demo=True, demo_origin=ORIGIN, llm_model=MODEL)
     app = create_app(settings)
     vectors = FakeQdrant()
     backend = app.state.retrieval
@@ -183,4 +188,83 @@ def test_compare_reserves_both_legs_and_stops_when_accounting_is_uncertain(publi
         assert tuple(row) == (reservation(3), None, 2)
     assert client.post(route, json=body, headers=headers).status_code == 429
     assert seen == ["standard", "agent"]
+
+
+def test_public_agent_scoped_search_and_failed_answers_reconcile_known_usage(public, caplog):
+    app, client, _ = public
+    demo = app.state.demo
+    demo.settings = demo.settings.model_copy(update={"demo_live_ai": True})
+    sample, = client.get("/documents").json()
+    guest = TestClient(app)
+    other = upload(guest, pdf()).json()["id"]
+    assert guest.post(f"/documents/{other}/index", headers={"Origin": ORIGIN}).status_code == 200
+    standard = iter([
+        '{"status":"answered","answer":"Unverified result [99]"}',
+        '{"status":"answered","answer":"There are twelve raised beds [1]."}',
+    ])
+    agent = iter(["[99]", "[1]"])
+    agent_choices = []
+    continuations = []
+
+    def sync_wire(request):
+        if request.url.path.endswith("/input_tokens"):
+            return counter()
+        return provider_response(message(next(standard)))
+
+    def async_wire(request):
+        if request.url.path.endswith("/input_tokens"):
+            return counter()
+        body = json.loads(request.content)
+        choice = body["tool_choice"]
+        agent_choices.append(choice)
+        if choice != "none":
+            assert choice == {"type": "function", "name": "search_documents"}
+            tool, = body["tools"]
+            assert set(tool["parameters"]["properties"]) == {"query"}
+            return provider_response([{"type": "function_call", "name": "search_documents",
+                                       "id": "fc_fixture", "call_id": "call_fixture",
+                                       "arguments": '{"query":"garden beds"}'}])
+        continuations.append(body["input"])
+        marker = next(agent)
+        return provider_response(message(json.dumps({"status": "answered", "answer": f"Twelve beds {marker}."})))
+
+    app.state.chat.llm.client = openai.OpenAI(api_key="fixture", max_retries=0, http_client=httpx2.Client(
+        transport=SyncGate(httpx2.MockTransport(sync_wire))))
+    app.state.agent.client = openai.AsyncOpenAI(api_key="fixture", max_retries=0, http_client=httpx2.AsyncClient(
+        transport=AsyncGate(httpx2.MockTransport(async_wire))))
+    body = {"question": "How many beds are in the garden?", "document_ids": [sample["id"], other]}
+    for route in ("/api/v1/chat", "/api/v1/agent/chat"):
+        assert client.post(route, json=body, headers={"Origin": ORIGIN}).status_code == 503
+        result = client.post(route, json=body, headers={"Origin": ORIGIN})
+        assert result.status_code == 200, result.json()
+        assert result.json()["citations"][0]["document_id"] == sample["id"]
+    assert len(agent_choices) == 4
+    for items in continuations:
+        output, = [item for item in items if item.get("type") == "function_call_output"]
+        wire_output = json.dumps(output["output"])
+        assert sample["id"] in wire_output and other not in wire_output
+    with demo.store.connect() as db:
+        assert [row[0] for row in db.execute("SELECT actual FROM demo_usage ORDER BY rowid")] == [
+            16308, 16308, 32616, 32616,
+        ]
+    assert "mode=standard code=invalid_citations usage=known" in caplog.text
+    assert "mode=agent code=invalid_citations usage=known" in caplog.text
+
+
+def test_public_standard_retrieval_failure_releases_unused_provider_reservation(public, monkeypatch):
+    from app.retrieval.vectors import VectorError
+
+    app, client, _ = public
+    demo = app.state.demo
+    demo.settings = demo.settings.model_copy(update={"demo_live_ai": True})
+    def unavailable(*args):
+        raise VectorError("Synthetic Qdrant outage")
+
+    monkeypatch.setattr(app.state.retrieval, "search", unavailable)
+    for _ in range(2):
+        failure = client.post("/api/v1/chat", json={"question": "When does the gate close?"},
+                              headers={"Origin": ORIGIN})
+        assert failure.status_code == 503
+    with demo.store.connect() as db:
+        assert [tuple(row) for row in db.execute("SELECT actual,workflows FROM demo_usage")] == [(0, 1), (0, 1)]
 

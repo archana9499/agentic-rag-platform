@@ -32,6 +32,10 @@ Use only citation_id values supplied by the tools. Cite factual claims with sepa
 If evidence is insufficient or tools fail without a usable source, abstain.
 Do not invent links, sources, or facts. Keep the answer readable."""
 logger = logging.getLogger(__name__)
+PUBLIC_INSTRUCTIONS = INSTRUCTIONS.replace(
+    "Use the document list, exact chunk, or page tool when\nthey help resolve gaps or compare documents. ",
+    "",
+)
 
 
 class TimedResponsesModel(OpenAIResponsesModel):
@@ -77,7 +81,11 @@ class LunaResponsesModel(TimedResponsesModel):
             model_settings = replace(model_settings, tool_choice="none")
         else:
             system_instructions += "\nUse the single available tool turn to retrieve relevant evidence. Prefer search_documents."
-            model_settings = replace(model_settings, tool_choice="required")
+            if self.settings.public_demo:
+                system_instructions += " Search for the user's subject and preserve its key terms."
+            model_settings = replace(
+                model_settings, tool_choice="search_documents" if self.settings.public_demo else "required",
+            )
         try:
             return await super().get_response(system_instructions, input, model_settings, tools, *args, **kwargs)
         except GateDenied:
@@ -130,12 +138,18 @@ class AgentService:
         usage = None
         try:
             model = self.make_model()
-            server = make_server(self.retrieval.documents, self.retrieval, scope, cap, minimum)
+            if settings.public_demo and scope is None:
+                raise ChatError(503, "agent_scope_required", "A workspace document scope is required.")
+            server = make_server(
+                self.retrieval.documents, self.retrieval, scope, cap, minimum,
+                scoped_search_only=settings.public_demo,
+            )
             with fail_after(settings.agent_timeout_seconds):
                 async with connect_documents(server, settings, scope) as connection:
                     agent = Agent(
                         name="Document intelligence",
-                        instructions=INSTRUCTIONS + FORMATTING if application_answer.get() else INSTRUCTIONS,
+                        instructions=(PUBLIC_INSTRUCTIONS if settings.public_demo else INSTRUCTIONS)
+                        + (FORMATTING if application_answer.get() else ""),
                         model=model,
                         mcp_servers=[connection], output_type=ModelAnswer,
                         model_settings=ModelSettings(
@@ -183,7 +197,9 @@ class AgentService:
 
         calls = connection.calls if connection is not None else []
         if error is not None:
-            logger.warning("Agent run failed (%s)", error.code)
+            logger.warning("Agent run failed code=%s scoped_documents=%d evidence=%d tools=%s",
+                           error.code, len(scope or ()), len(connection.evidence) if connection else 0,
+                           [(call["name"], call["status"]) for call in calls])
         return {
             "api_version": "1",
             "conversation_id": conversation_id,
