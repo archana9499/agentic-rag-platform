@@ -1,0 +1,10 @@
+{
+  "baseline": {"chunk_size": 500, "chunk_overlap": 100, "top_k": 5},
+  "A_chunking": [
+    {"chunk_size": 300, "chunk_overlap": 50, "top_k": 5},
+    {"chunk_size": 500, "chunk_overlap": 100, "top_k": 5},
+    {"chunk_size": 800, "chunk_overlap": 120, "top_k": 5}
+  ],
+  "B_top_k": [3, 5, 8],
+  "C_modes": ["standard", "agent"]
+}

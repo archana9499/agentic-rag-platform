@@ -1,0 +1,186 @@
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+from unittest.mock import AsyncMock
+from uuid import UUID
+
+import httpx
+import pymupdf
+import pytest
+from fastapi.testclient import TestClient
+
+from app.chat.llm import ChatError
+from app.core.config import Settings
+from app.main import create_app
+from test_retrieval import FakeModel, FakeQdrant
+
+ORIGIN = "http://localhost:25180"
+
+
+@pytest.fixture
+def public(tmp_path, monkeypatch):
+    settings = Settings(_env_file=None, storage_dir=tmp_path, public_demo=True, demo_origin=ORIGIN)
+    app = create_app(settings)
+    vectors = FakeQdrant()
+    backend = app.state.retrieval
+    # Reuse the vector fixture with the same public-only collection rename as production.
+    def transport(request):
+        path = request.url.path.replace("/aurora_public_demo_v1", "/knowledge_chunks")
+        return vectors(httpx.Request(request.method, request.url.copy_with(path=path), content=request.content))
+
+    backend.vectors.client.close()
+    backend.vectors.client = httpx.Client(base_url=settings.qdrant_url, transport=httpx.MockTransport(transport))
+    monkeypatch.setattr(backend.embeddings, "_load", FakeModel)
+    with TestClient(app) as first:
+        yield app, first, vectors
+
+
+def pdf(pages=1):
+    with pymupdf.open() as doc:
+        for _ in range(pages):
+            doc.new_page().insert_text((50, 50), "The cats are local to this workspace.")
+        return doc.tobytes()
+
+
+def upload(client, data):
+    return client.post("/documents", files={"file": ("fixture.pdf", data, "application/pdf")}, headers={"Origin": ORIGIN})
+
+
+def test_public_scope_upload_protection_and_cleanup(public):
+    app, first, points = public
+    second = TestClient(app)
+    index = first.get("/documents")
+    assert "HttpOnly" in index.headers["set-cookie"] and "SameSite=strict" in index.headers["set-cookie"]
+    sample, = index.json()
+    assert sample["read_only"]
+    assert first.get("/openapi.json").status_code == 404
+    assert first.get("/docs").status_code == 404
+    assert first.get("/private/results.json").status_code == 404
+    content = pdf()
+    assert first.post("/documents", files={"file": ("a.pdf",content,"application/pdf")}).status_code == 403
+    assert upload(first, b"invalid").status_code == 415
+    assert upload(first, pdf(21)).status_code == 422
+    own = upload(first, content).json()["id"]
+    assert upload(first, content).status_code == 409
+    assert upload(second, content).status_code == 201
+    assert first.post(f"/documents/{own}/index", headers={"Origin": ORIGIN}).status_code == 200
+    assert first.get(f"/documents/{own}/index/verification").json()["verified"]
+    assert second.get(f"/documents/{own}").status_code == 404
+    assert second.get(f"/documents/{own}/pages/1").status_code == 404
+    assert second.get(f"/documents/{own}/index/verification").status_code == 404
+    assert second.delete(f"/documents/{own}", headers={"Origin": ORIGIN}).status_code == 404
+    for path in (f"/documents/{own}/index", f'/documents/{sample["id"]}/index'):
+        assert second.post(path, headers={"Origin": ORIGIN}).status_code == 404
+    assert first.delete(f'/documents/{sample["id"]}', headers={"Origin": ORIGIN}).status_code == 404
+    for client, expected in ((first, [own]), (second, [])):
+        response = client.post("/api/search", json={"query":"cats","document_ids":[own]}, headers={"Origin": ORIGIN})
+        assert [item["document_id"] for item in response.json()["results"]] == expected
+
+    for route in ("/api/v1/chat", "/api/v1/agent/chat"):
+        response = first.post(route, json={"question":"What do we know?"}, headers={"Origin": ORIGIN})
+        assert response.status_code == 503 and response.json()["code"] == "demo_ai_disabled"
+    demo = app.state.demo
+    owner, _ = demo.begin(first.cookies["aurora_workspace"])
+    with demo.store.connect() as db:
+        db.execute("UPDATE demo_sessions SET expires=0 WHERE id=?", (owner,))
+    demo.cleanup()
+    assert demo.store.detail(UUID(own),0,1)
+    demo.end(owner)
+    demo.cleanup()
+    assert demo.store.detail(UUID(own),0,1) is None
+    assert not any(row["payload"]["document_id"] == own for row in points.points.values())
+    assert first.get("/documents").json() == [sample]
+
+
+def test_budget_reservation_is_atomic_and_persistent(public):
+    app, _, _ = public
+    demo = app.state.demo
+    demo.settings = demo.settings.model_copy(update={"demo_daily_budget_usd": 0.005})
+
+    def reserve(_):
+        try:
+            return demo.reserve("owner", "peer", 1)
+        except ChatError as exc:
+            assert exc.code == "demo_allowance"
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        admitted = [ticket for ticket in pool.map(reserve, range(5)) if ticket]
+    assert len(admitted) == 1
+    replacement = type(demo)(demo.settings, demo.documents, demo.retrieval)
+    assert replacement.store.database == demo.store.database
+    with pytest.raises(ChatError, match="allowance"):
+        replacement.reserve("different", "peer", 1)
+    replacement.reconcile(admitted[0], 0.002)
+    with pytest.raises(ChatError, match="allowance"):
+        replacement.reserve("different", "peer", 1)
+
+    with replacement.store.connect() as db:
+        assert db.execute("SELECT actual FROM demo_usage").fetchone()[0] == 2_000_000
+
+
+def test_demo_ai_scopes_both_modes_and_reports_exhaustion(public, monkeypatch):
+    app, client, _ = public
+    sample, = client.get("/documents").json()
+    guest = TestClient(app)
+    other = upload(guest, pdf()).json()["id"]
+    demo = app.state.demo
+    demo.settings = demo.settings.model_copy(update={"demo_live_ai": True, "demo_daily_budget_usd": 0.90})
+    fake = AsyncMock(return_value=({
+        "api_version": "1", "conversation_id": None, "status": "insufficient_evidence",
+        "answer": "Fixture abstention.", "model": "fixture", "citations": [], "evidence": [],
+        "configuration": {}, "generation_configuration": {}, "retrieval_ms": 0,
+        "generation_ms": 0, "total_ms": 0, "request_id": "fixture", "prompt_version": "fixture",
+        "tools": [], "tool_call_count": 0, "error": None,
+        "provider_used": True, "estimated_cost_usd": 0.001,
+    }, 200))
+    monkeypatch.setattr("app.core.demo.execute_application", fake)
+    for route in ("/api/v1/chat", "/api/v1/agent/chat"):
+        response = client.post(route, json={"question": "What evidence is available?", "document_ids": [other, sample["id"]]},
+                               headers={"Origin": ORIGIN})
+        assert response.status_code == 200, response.text
+        assert fake.await_args.args[2].document_ids == [UUID(sample["id"])]
+    demo.settings = demo.settings.model_copy(update={"demo_daily_budget_usd": 0.001})
+    blocked = client.post("/api/v1/agent/chat", json={"question": "What evidence is available?"}, headers={"Origin": ORIGIN})
+    assert blocked.status_code == 429 and blocked.json()["code"] == "demo_allowance"
+    assert fake.await_count == 2
+
+
+def test_compare_reserves_both_legs_and_stops_when_accounting_is_uncertain(public, monkeypatch):
+    from app.core.luna import active_allowance, reservation
+
+    app, client, _ = public
+    demo = app.state.demo
+    demo.settings = demo.settings.model_copy(update={"demo_live_ai": True, "demo_daily_budget_usd": 0.010})
+    headers = {"Origin": ORIGIN}
+    body = {"question": "How many beds?"}
+    route = "/api/v1/agent/compare"
+    seen = []
+
+    async def execute(mode, state, scoped):
+        seen.append(mode)
+        allowance = active_allowance.get()
+        if mode == "agent":
+            allowance.uncertain = True
+            raise ChatError(503, "fixture", "Simulated uncertain usage")
+        allowance.actual = 200
+        return {
+            "api_version": "1", "conversation_id": None, "status": "answered",
+            "answer": "Fixture [1].", "model": "fixture", "citations": [], "evidence": [],
+            "configuration": {}, "generation_configuration": {}, "retrieval_ms": 0,
+            "generation_ms": 0, "total_ms": 0, "request_id": "fixture",
+        }, 200
+
+    monkeypatch.setattr("app.core.demo.execute_application", execute)
+    assert client.post(route, json=body, headers=headers).status_code == 429
+    assert seen == []
+    demo.settings = demo.settings.model_copy(update={"demo_daily_budget_usd": 0.50})
+    result = client.post(route, json=body, headers=headers)
+    assert result.status_code == 200
+    assert result.json()["standard"]["answer"]["status"] == "answered"
+    assert result.json()["agent"]["error"]
+    assert seen == ["standard", "agent"]
+    with demo.store.connect() as db:
+        row, = db.execute("SELECT reserved,actual,workflows FROM demo_usage")
+        assert tuple(row) == (reservation(3), None, 2)
+    assert client.post(route, json=body, headers=headers).status_code == 429
+    assert seen == ["standard", "agent"]
+

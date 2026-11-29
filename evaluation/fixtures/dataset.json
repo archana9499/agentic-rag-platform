@@ -1,0 +1,100 @@
+{
+  "version": "synthetic-v1",
+  "synthetic": true,
+  "questions": [
+    {
+      "id": "fixture-beds",
+      "question": "How many raised beds are in the trial garden?",
+      "answerable": true,
+      "expected_answer": "Twelve.",
+      "evidence": [
+        {
+          "document": "47255e0586221d9b596c63bc42ea3ac6f8b4fa9c2e66c1168670a7dfafb5747e",
+          "page": 1,
+          "start": 0,
+          "end": 40,
+          "text": "The trial garden has twelve raised beds."
+        }
+      ],
+      "documents": [
+        "47255e0586221d9b596c63bc42ea3ac6f8b4fa9c2e66c1168670a7dfafb5747e",
+        "4a61ef3518a319ba73266fc830a92ec0b3d643c84c0392763872fed996a8dcbe"
+      ],
+      "category": "factual",
+      "difficulty": "easy",
+      "review_status": "fixture_verified"
+    },
+    {
+      "id": "fixture-two-pages",
+      "question": "How many raised beds are there and when does the north gate close?",
+      "answerable": true,
+      "expected_answer": "Twelve beds, and the north gate closes at 6 p.m.",
+      "evidence": [
+        {
+          "document": "47255e0586221d9b596c63bc42ea3ac6f8b4fa9c2e66c1168670a7dfafb5747e",
+          "page": 1,
+          "start": 0,
+          "end": 40,
+          "text": "The trial garden has twelve raised beds."
+        },
+        {
+          "document": "47255e0586221d9b596c63bc42ea3ac6f8b4fa9c2e66c1168670a7dfafb5747e",
+          "page": 2,
+          "start": 0,
+          "end": 31,
+          "text": "The north gate closes at 6 p.m."
+        }
+      ],
+      "documents": [
+        "47255e0586221d9b596c63bc42ea3ac6f8b4fa9c2e66c1168670a7dfafb5747e",
+        "4a61ef3518a319ba73266fc830a92ec0b3d643c84c0392763872fed996a8dcbe"
+      ],
+      "category": "multi_page",
+      "difficulty": "medium",
+      "review_status": "fixture_verified"
+    },
+    {
+      "id": "fixture-two-documents",
+      "question": "How many raised beds and seed packets are recorded?",
+      "answerable": true,
+      "expected_answer": "Twelve raised beds and forty seed packets.",
+      "evidence": [
+        {
+          "document": "47255e0586221d9b596c63bc42ea3ac6f8b4fa9c2e66c1168670a7dfafb5747e",
+          "page": 1,
+          "start": 0,
+          "end": 40,
+          "text": "The trial garden has twelve raised beds."
+        },
+        {
+          "document": "4a61ef3518a319ba73266fc830a92ec0b3d643c84c0392763872fed996a8dcbe",
+          "page": 1,
+          "start": 0,
+          "end": 40,
+          "text": "The seed archive contains forty packets."
+        }
+      ],
+      "documents": [
+        "47255e0586221d9b596c63bc42ea3ac6f8b4fa9c2e66c1168670a7dfafb5747e",
+        "4a61ef3518a319ba73266fc830a92ec0b3d643c84c0392763872fed996a8dcbe"
+      ],
+      "category": "multi_document",
+      "difficulty": "medium",
+      "review_status": "fixture_verified"
+    },
+    {
+      "id": "fixture-no-evidence",
+      "question": "Who designed the garden?",
+      "answerable": false,
+      "expected_answer": null,
+      "evidence": [],
+      "documents": [
+        "47255e0586221d9b596c63bc42ea3ac6f8b4fa9c2e66c1168670a7dfafb5747e",
+        "4a61ef3518a319ba73266fc830a92ec0b3d643c84c0392763872fed996a8dcbe"
+      ],
+      "category": "insufficient_evidence",
+      "difficulty": "easy",
+      "review_status": "fixture_verified"
+    }
+  ]
+}

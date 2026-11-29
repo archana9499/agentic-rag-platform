@@ -1,0 +1,65 @@
+services:
+  backend:
+    build: ./backend
+    ports:
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+    environment:
+      APP_CORS_ORIGINS: '${APP_CORS_ORIGINS:-["http://localhost:5173","http://127.0.0.1:5173"]}'
+      APP_STORAGE_DIR: /app/data
+      APP_MAX_UPLOAD_BYTES: ${APP_MAX_UPLOAD_BYTES:-52428800}
+      APP_CHUNK_SIZE: ${APP_CHUNK_SIZE:-1000}
+      APP_CHUNK_OVERLAP: ${APP_CHUNK_OVERLAP:-150}
+      APP_QDRANT_URL: http://qdrant:6333
+      APP_QDRANT_COLLECTION: ${APP_QDRANT_COLLECTION:-knowledge_chunks}
+      APP_EMBEDDING_MODEL: ${APP_EMBEDDING_MODEL:-sentence-transformers/all-MiniLM-L6-v2}
+      APP_EMBEDDING_REVISION: ${APP_EMBEDDING_REVISION:-c9745ed1d9f207416be6d2e6f8de32d1f16199bf}
+      APP_EMBEDDING_DIMENSIONS: ${APP_EMBEDDING_DIMENSIONS:-384}
+      APP_EMBEDDING_DEVICE: ${APP_EMBEDDING_DEVICE:-cpu}
+      APP_EMBEDDING_BATCH_SIZE: ${APP_EMBEDDING_BATCH_SIZE:-32}
+      APP_SEARCH_TOP_K: ${APP_SEARCH_TOP_K:-5}
+      APP_SEARCH_SCORE_THRESHOLD: ${APP_SEARCH_SCORE_THRESHOLD:-0.25}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      APP_LLM_MODEL: ${APP_LLM_MODEL:-gpt-6-luna}
+      APP_LLM_TEMPERATURE: ${APP_LLM_TEMPERATURE:-}
+      APP_LLM_MAX_OUTPUT_TOKENS: ${APP_LLM_MAX_OUTPUT_TOKENS:-700}
+      APP_LLM_TIMEOUT_SECONDS: ${APP_LLM_TIMEOUT_SECONDS:-20}
+      APP_LLM_RETRIES: ${APP_LLM_RETRIES:-2}
+      APP_CHAT_TOP_K: ${APP_CHAT_TOP_K:-8}
+      APP_CHAT_SCORE_THRESHOLD: ${APP_CHAT_SCORE_THRESHOLD:-0.25}
+      APP_CHAT_CONTEXT_TOKENS: ${APP_CHAT_CONTEXT_TOKENS:-12000}
+      APP_AGENT_MAX_TURNS: ${APP_AGENT_MAX_TURNS:-6}
+      APP_AGENT_MAX_TOOL_CALLS: ${APP_AGENT_MAX_TOOL_CALLS:-10}
+      APP_AGENT_TOOL_TIMEOUT_SECONDS: ${APP_AGENT_TOOL_TIMEOUT_SECONDS:-12}
+      APP_AGENT_TIMEOUT_SECONDS: ${APP_AGENT_TIMEOUT_SECONDS:-90}
+      APP_LANGFUSE_ENABLED: ${APP_LANGFUSE_ENABLED:-false}
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_BASE_URL: ${LANGFUSE_BASE_URL:-https://cloud.langfuse.com}
+      HF_HOME: /app/model-cache
+    volumes:
+      - ./backend/app:/app/app
+      - document_data:/app/data
+      - model_cache:/app/model-cache
+    command: ["python", "-m", "uvicorn", "app.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "127.0.0.1:${FRONTEND_PORT:-5173}:5173"
+    environment:
+      VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+    volumes:
+      - ./frontend/src:/app/src
+      - ./frontend/index.html:/app/index.html
+
+  qdrant:
+    image: qdrant/qdrant:v1.17.0
+    ports:
+      - "127.0.0.1:${QDRANT_PORT:-6333}:6333"
+    volumes:
+      - qdrant_storage:/qdrant/storage
+
+volumes:
+  document_data:
+  model_cache:
+  qdrant_storage:
