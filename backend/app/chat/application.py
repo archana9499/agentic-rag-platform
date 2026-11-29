@@ -1,5 +1,6 @@
 """Application chat orchestration. Historical runners call execute directly."""
 import json
+import logging
 import re
 from time import perf_counter
 from uuid import uuid4
@@ -89,7 +90,11 @@ def usage_metrics(calls: list[Generation]) -> tuple[dict | None, float | None]:
 
 
 GAP = "Evidence gap: The selected documents do not support the rest of the question."
-MARKER = re.compile(r"\[[1-9][0-9]{0,2}\]")
+CITATION_MARKER = r"\[[1-9][0-9]{0,2}\]"
+MARKER = re.compile(CITATION_MARKER)
+POST_PUNCTUATION_MARKERS = re.compile(rf"([.!?;])[ \t]+({CITATION_MARKER}(?:[ \t]*{CITATION_MARKER})*)")
+CLAUSE_BOUNDARY = re.compile(r"(?<=[.!?;])(?<!\b(?i:e\.g\.|i\.e\.))\s+(?=[*_“\"‘']*[A-Z])")
+grounding_logger = logging.getLogger("uvicorn.error.aurora.grounding")
 EXTERNAL = re.compile(
     r"\b(?:beyond (?:the )?(?:retrieved|provided|available) evidence|"
     r"from (?:general|medical|outside) knowledge|outside the (?:documents|evidence)|"
@@ -97,34 +102,39 @@ EXTERNAL = re.compile(
 )
 
 
-def check_grounding(answer: str, citations: list[dict]) -> None:
-    """Fail closed on missing claim markers or supplementary content in a stated evidence gap."""
+def grounding_failure(answer: str, citations: list[dict]) -> str | None:
     lines = [line.strip() for line in answer.splitlines() if line.strip()]
     partial = bool(lines and lines[-1] == GAP)
-    sources = {citation["citation_id"]: citation["excerpt"] for citation in citations} if partial else {}
+    sources = {citation["citation_id"]: citation["excerpt"] for citation in citations}
     for index, line in enumerate(lines):
         if line == GAP and index == len(lines) - 1:
             continue
-        if line.startswith("Evidence gap:") or EXTERNAL.search(line):
-            break
+        if line.startswith("Evidence gap:"):
+            return "invalid_evidence_gap"
+        if EXTERNAL.search(line):
+            return "external_knowledge_disclaimer"
         if re.fullmatch(r"#{1,6} [^.!?\[\]]{1,80}", line):
             continue
         content = re.sub(r"^(?:[-+*]|\d+\.)\s+", "", line)
-        clauses = re.split(r"(?<=[.!?;])\s+(?=[A-Z])", content)
-        if any(not MARKER.search(clause) for clause in clauses):
-            break
-        if partial:
-            # Partial answers quote the supported text. The gap itself carries no facts.
-            for clause in clauses:
-                claim = " ".join(MARKER.sub("", clause).split()).strip(" *_\"“”.'!?")
-                if not claim or not any(
-                    claim in " ".join(sources.get(int(marker[1:-1]), "").split())
-                    for marker in MARKER.findall(clause)
-                ):
-                    raise ChatError(502, "incomplete_grounding", "The partial answer could not be verified against its document citations.")
-    else:
-        return
-    raise ChatError(502, "incomplete_grounding", "The answer could not be verified against its document citations.")
+        # Bind post-punctuation markers to the preceding claim before finding clause boundaries.
+        content = POST_PUNCTUATION_MARKERS.sub(r" \2\1", content)
+        for clause in CLAUSE_BOUNDARY.split(content):
+            ids = [int(marker[1:-1]) for marker in MARKER.findall(clause)]
+            claim = " ".join(MARKER.sub("", clause).split()).strip(" *_\"“”.'!?")
+            if not claim or not ids:
+                return "missing_claim_citation"
+            if any(number not in sources for number in ids):
+                return "citation_not_mapped"
+            if partial and not any(claim in " ".join(sources[number].split()) for number in ids):
+                return "partial_excerpt_mismatch"
+    return None
+
+
+def check_grounding(answer: str, citations: list[dict]) -> None:
+    """Fail closed on missing claim markers or supplementary content in a stated evidence gap."""
+    if reason := grounding_failure(answer, citations):
+        grounding_logger.warning("grounding_failure reason=%s citation_count=%d", reason, len(citations))
+        raise ChatError(502, "incomplete_grounding", "The answer could not be verified against its document citations.")
 
 
 async def execute_application(mode, state, body):

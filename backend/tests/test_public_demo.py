@@ -308,6 +308,64 @@ def test_public_agent_failure_diagnostics_and_ledger(public, monkeypatch, caplog
         assert db.execute("SELECT actual FROM demo_usage").fetchone()[0] == 32616
 
 
+@pytest.mark.parametrize(("answer", "expected_status", "reason"), [
+    (
+        "### Obsessions and compulsions\n"
+        "Obsessions are unwanted experiences (e.g. Intrusive thoughts) [1]. They can be distressing [1].\n\n"
+        "- Compulsions are repeated actions. [1] They can include checking. [1]",
+        200, None,
+    ),
+    (
+        "Obsessions are unwanted experiences. [1] Compulsions cure OCD.",
+        503, "missing_claim_citation",
+    ),
+    (
+        "Obsessions are unwanted experiences [1].\n\n"
+        "Compulsions cure OCD [1].\n\n"
+        "Evidence gap: The selected documents do not support the rest of the question.",
+        503, "partial_excerpt_mismatch",
+    ),
+    ("Obsessions are unwanted experiences [1].\nFrom general knowledge, compulsions cure OCD [1].",
+     503, "external_knowledge_disclaimer"),
+])
+def test_public_workbook_agent_multi_paragraph_grounding(public, caplog, answer, expected_status, reason):
+    app, client, _ = public
+    app.state.demo.settings = app.state.demo.settings.model_copy(update={"demo_live_ai": True})
+    with pymupdf.open() as document:
+        document.new_page().insert_textbox(pymupdf.Rect(50, 50, 540, 450),
+            "Obsessions are unwanted experiences (e.g. Intrusive thoughts). They can be distressing. "
+            "Compulsions are repeated actions. They can include checking.")
+        workbook = document.tobytes()
+    doc = upload(client, workbook).json()["id"]
+    assert client.post(f"/documents/{doc}/index", headers={"Origin": ORIGIN}).status_code == 200
+
+    sends = []
+
+    def wire(request):
+        if request.url.path.endswith("/input_tokens"):
+            return counter()
+        sends.append(json.loads(request.content))
+        if len(sends) == 1:
+            return provider_response([{"type": "function_call", "name": "search_documents",
+                                       "id": "fc_fixture", "call_id": "call_fixture",
+                                       "arguments": '{"query":"obsessions and compulsions"}'}])
+        return provider_response(message(json.dumps({"status": "answered", "answer": answer})))
+
+    app.state.agent.client = openai.AsyncOpenAI(api_key="fixture", max_retries=0, http_client=httpx2.AsyncClient(
+        transport=AsyncGate(httpx2.MockTransport(wire))))
+    result = client.post("/api/v1/agent/chat", json={"question": "What is OCD?", "document_ids": [doc]},
+                         headers={"Origin": ORIGIN})
+    assert result.status_code == expected_status, result.json()
+    assert len(sends) == 2
+    if reason:
+        assert f"grounding_failure reason={reason}" in caplog.text
+        assert answer not in caplog.text
+    else:
+        assert result.json()["citations"][0]["document_id"] == doc
+    with app.state.demo.store.connect() as db:
+        assert db.execute("SELECT actual FROM demo_usage").fetchone()[0] == 32616
+
+
 def test_public_agent_allows_slow_qdrant_query_within_its_http_timeout(public, monkeypatch, caplog):
     app, client, _ = public
     demo = app.state.demo

@@ -1,8 +1,12 @@
+import logging
 from math import isfinite
 from threading import Lock
+from time import perf_counter
 from typing import Any
 
 from app.core.config import Settings
+
+logger = logging.getLogger("uvicorn.error.aurora.embedding")
 
 
 class EmbeddingError(Exception):
@@ -86,8 +90,14 @@ class EmbeddingService:
             return []
         if any(not text.strip() for text in texts):
             raise EmbeddingError("Cannot embed blank text.")
+        started = perf_counter()
+        lock_ms = prepare_ms = encode_ms = None
+        cold = None
         try:
             with self.lock:
+                acquired = perf_counter()
+                lock_ms = round((acquired - started) * 1000)
+                cold = self.model is None
                 model = self._ready_model()
                 limit = model.max_seq_length
                 if any(count > limit for count in self._token_counts(model, texts)):
@@ -95,15 +105,25 @@ class EmbeddingService:
                         f"Embedding input exceeds the model limit of {limit} tokens. "
                         "Use a shorter query or ingest the PDF with smaller chunks."
                     )
-                vectors = model.encode(
-                    texts, batch_size=self.settings.embedding_batch_size,
-                    normalize_embeddings=True, show_progress_bar=False, precision="float32",
-                    prompt="",
-                ).tolist()
+                encoding = perf_counter()
+                prepare_ms = round((encoding - acquired) * 1000)
+                try:
+                    vectors = model.encode(
+                        texts, batch_size=self.settings.embedding_batch_size,
+                        normalize_embeddings=True, show_progress_bar=False, precision="float32",
+                        prompt="",
+                    ).tolist()
+                finally:
+                    encode_ms = round((perf_counter() - encoding) * 1000)
         except EmbeddingError:
             raise
         except Exception as exc:
             raise EmbeddingError("The embedding model could not load or encode the text.") from exc
+        finally:
+            elapsed_ms = round((perf_counter() - started) * 1000)
+            if self.settings.public_demo and elapsed_ms >= 2000:
+                logger.warning("public_embedding_slow total_ms=%d lock_ms=%s prepare_ms=%s encode_ms=%s "
+                               "cold=%s batch=%d", elapsed_ms, lock_ms, prepare_ms, encode_ms, cold, len(texts))
         if len(vectors) != len(texts) or any(
             len(vector) != self.settings.embedding_dimensions
             or not all(isfinite(value) for value in vector)
