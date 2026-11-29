@@ -14,7 +14,7 @@ from app.agentic.tools import DocumentList, SearchResult, Source
 from app.core.config import Settings
 from app.core.observability import Observability, span, traced
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn.error.aurora.mcp")
 
 TOOL_OUTPUTS = {
     "search_documents": SearchResult,

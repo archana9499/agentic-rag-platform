@@ -19,7 +19,7 @@ OUTPUT_NUSD = 500
 COUNT_FIELDS = frozenset({"model", "input", "instructions", "tools", "text",
                           "reasoning", "tool_choice", "truncation", "parallel_tool_calls"})
 TOOL_NAMES = frozenset({"search_documents", "get_source_chunk", "get_document_page", "list_documents"})
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("uvicorn.error.aurora.luna")
 
 
 def reservation(answers, rewrites=0, answer_cap=ANSWER_CAP):
@@ -184,6 +184,18 @@ class AsyncGate(httpx2.AsyncBaseTransport):
         response = await self.delegate.handle_async_request(request)
         await response.aread()
         settle(response, allowance, count, cap)
+        if response.status_code == 200:
+            try:
+                data = response.json()
+                status = data.get("status")
+                if status != "completed":
+                    details = data.get("incomplete_details")
+                    reason = details.get("reason") if isinstance(details, dict) else None
+                    logger.warning("agent_provider_response status=%s reason=%s",
+                                   status if status in ("failed", "incomplete", "queued", "in_progress", "cancelled") else "unknown",
+                                   reason if reason in ("max_output_tokens", "content_filter") else "unknown")
+            except (AttributeError, TypeError, ValueError):
+                logger.warning("agent_provider_response status=invalid_payload")
         return response
 
     async def aclose(self):

@@ -1,3 +1,4 @@
+import logging
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -15,6 +16,7 @@ Page = Annotated[int, Field(strict=True, ge=1, le=1_000_000)]
 ChunkIndex = Annotated[int, Field(strict=True, ge=0, le=2**31 - 1)]
 SearchLimit = Annotated[int, Field(strict=True, ge=1, le=8)]
 CHUNK_LIMIT = 8000
+logger = logging.getLogger("uvicorn.error.aurora.agent_tools")
 
 
 class StrictDocumentMCP(FastMCP):
@@ -100,7 +102,9 @@ def make_server(
             result = await to_thread.run_sync(
                 retrieval.search, query, top_k, allowed, threshold, abandon_on_cancel=True,
             )
-        except (EmbeddingError, RetrievalError, VectorError):
+        except (EmbeddingError, RetrievalError, VectorError) as exc:
+            if scoped_search_only:
+                logger.warning("agent_search_failed exception=%s", type(exc).__name__)
             raise ToolError("Document search could not complete. Try a shorter query or another tool.") from None
         sources = []
         for hit in result["results"][:top_k]:

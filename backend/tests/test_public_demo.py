@@ -257,6 +257,55 @@ def test_public_agent_scoped_search_and_failed_answers_reconcile_known_usage(pub
     assert "mode=agent code=invalid_citations usage=known" in caplog.text
 
 
+@pytest.mark.parametrize(("failure", "expected_log"), [
+    ("no_sources", "agent_failure_invalid_citations stage=evidence_validation"),
+    ("tool_error", "agent_failure_agent_evidence_unavailable stage=evidence_validation"),
+    ("incomplete", "agent_failure_agent_invalid_response stage=runner exception=ModelBehaviorError"),
+])
+def test_public_agent_failure_diagnostics_and_ledger(public, monkeypatch, caplog, failure, expected_log):
+    from app.retrieval.vectors import VectorError
+
+    app, client, _ = public
+    demo = app.state.demo
+    demo.settings = demo.settings.model_copy(update={"demo_live_ai": True})
+    sensitive = "private-test-source-that-must-not-appear-in-logs"
+    if failure == "no_sources":
+        monkeypatch.setattr(app.state.retrieval, "search",
+                            lambda *args: {"results": [], "retrieval_ms": 0})
+    elif failure == "tool_error":
+        def unavailable(*args):
+            raise VectorError(sensitive)
+        monkeypatch.setattr(app.state.retrieval, "search", unavailable)
+
+    sends = []
+
+    def wire(request):
+        if request.url.path.endswith("/input_tokens"):
+            return counter()
+        sends.append(json.loads(request.content))
+        if len(sends) == 1:
+            return provider_response([{"type": "function_call", "name": "search_documents",
+                                       "id": "fc_fixture", "call_id": "call_fixture",
+                                       "arguments": '{"query":"garden beds"}'}])
+        data = provider_response(message(json.dumps({"status": "answered", "answer": f"{sensitive} [1]"}))).json()
+        if failure == "incomplete":
+            data.update(status="incomplete", incomplete_details={"reason": "max_output_tokens"})
+        return httpx2.Response(200, json=data)
+
+    app.state.agent.client = openai.AsyncOpenAI(api_key="fixture", max_retries=0, http_client=httpx2.AsyncClient(
+        transport=AsyncGate(httpx2.MockTransport(wire))))
+    result = client.post("/api/v1/agent/chat", json={"question": sensitive}, headers={"Origin": ORIGIN})
+    assert result.status_code == 503 and sensitive not in result.text
+    assert len(sends) == 2 and sends[1]["tool_choice"] == "none"
+    assert expected_log in caplog.text and sensitive not in caplog.text
+    if failure == "tool_error":
+        assert "agent_search_failed exception=VectorError" in caplog.text
+    if failure == "incomplete":
+        assert "agent_provider_response status=incomplete reason=max_output_tokens" in caplog.text
+    with demo.store.connect() as db:
+        assert db.execute("SELECT actual FROM demo_usage").fetchone()[0] == 32616
+
+
 def test_public_standard_retrieval_failure_releases_unused_provider_reservation(public, monkeypatch):
     from app.retrieval.vectors import VectorError
 
