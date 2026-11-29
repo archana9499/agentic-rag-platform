@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 from contextlib import contextmanager
 from threading import Lock
 from time import perf_counter
@@ -10,6 +11,8 @@ from app.core.observability import Observability, span
 from app.documents.store import DocumentStore
 from app.retrieval.embeddings import EmbeddingError, EmbeddingService
 from app.retrieval.vectors import QdrantStore, VectorError
+
+logger = logging.getLogger("uvicorn.error.aurora.retrieval")
 
 
 def point_id(chunk: dict) -> str:
@@ -161,19 +164,31 @@ class RetrievalService:
                     self.vectors.delete(key)
             self.documents.delete(document_id)
 
+    @contextmanager
+    def search_timing(self, phase):
+        started = perf_counter()
+        try:
+            yield
+        finally:
+            elapsed = perf_counter() - started
+            if self.settings.public_demo and elapsed >= 2:
+                logger.warning("public_search_slow phase=%s elapsed_ms=%.0f", phase, elapsed * 1000)
+
     def search(self, query: str, top_k: int | None, document_ids: list[UUID] | None, threshold: float | None):
         started = perf_counter()
         top_k = self.settings.search_top_k if top_k is None else top_k
-        eligible = self.documents.indexed_ids(self.target)
+        with self.search_timing("document_scope"):
+            eligible = self.documents.indexed_ids(self.target)
         if document_ids is not None:
             eligible.intersection_update(str(document_id) for document_id in document_ids)
         results = []
         if eligible:
-            if not self.vectors.ensure(create=False):
-                raise RetrievalError(503, "The Qdrant collection is missing. Check the document indexes.")
-            with span("query.embedding"):
+            with self.search_timing("qdrant_collection"):
+                if not self.vectors.ensure(create=False):
+                    raise RetrievalError(503, "The Qdrant collection is missing. Check the document indexes.")
+            with self.search_timing("embedding"), span("query.embedding"):
                 vector = self.embeddings.encode([query])[0]
-            with span("qdrant.retrieval", top_k=top_k, score_threshold=threshold,
+            with self.search_timing("qdrant_query"), span("qdrant.retrieval", top_k=top_k, score_threshold=threshold,
                       collection=self.settings.qdrant_collection) as observation:
                 points = self.vectors.search(vector, sorted(eligible), top_k, threshold)
                 Observability.update(observation, candidate_count=len(points))

@@ -4,6 +4,8 @@ import httpx
 
 from app.core.config import Settings
 
+QDRANT_HTTP_TIMEOUT_SECONDS = 15
+
 
 class VectorError(Exception):
     pass
@@ -15,7 +17,7 @@ class CollectionConflict(VectorError):
 
 class QdrantStore:
     def __init__(self, settings: Settings, embedding: dict):
-        self.client = httpx.Client(base_url=settings.qdrant_url.rstrip("/"), timeout=15)
+        self.client = httpx.Client(base_url=settings.qdrant_url.rstrip("/"), timeout=QDRANT_HTTP_TIMEOUT_SECONDS)
         self.path = f"/collections/{settings.qdrant_collection}"
         self.embedding = embedding
         self.experiment = settings.experiment_index

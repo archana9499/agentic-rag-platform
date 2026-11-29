@@ -19,7 +19,7 @@ from app.chat.llm import ChatError
 from app.core.luna import Allowance, MODEL, active_allowance, reservation
 from app.retrieval.embeddings import EmbeddingError
 from app.retrieval.service import RetrievalError
-from app.retrieval.vectors import VectorError
+from app.retrieval.vectors import QDRANT_HTTP_TIMEOUT_SECONDS, VectorError
 
 COOKIE = "aurora_workspace"
 SAMPLES = "shared"
@@ -42,6 +42,11 @@ def demo_settings(settings):
         "llm_timeout_seconds": min(20, settings.llm_timeout_seconds),
         "agent_max_turns": min(2, settings.agent_max_turns),
         "agent_max_tool_calls": min(3, settings.agent_max_tool_calls),
+        # Allow one slow Qdrant operation to finish, plus a short MCP overhead margin.
+        # Preserve deliberately configured deadlines and the separate overall agent cap.
+        "agent_tool_timeout_seconds": (settings.agent_tool_timeout_seconds
+                                       if "agent_tool_timeout_seconds" in settings.model_fields_set
+                                       else QDRANT_HTTP_TIMEOUT_SECONDS + 1),
         "agent_timeout_seconds": min(50, settings.agent_timeout_seconds),
         "chat_context_tokens": min(6000, settings.chat_context_tokens), "chat_top_k": min(5, settings.chat_top_k),
     })

@@ -176,6 +176,10 @@ class DocumentConnection(MCPServerStreamableHttp):
             return output
         except TimeoutError:
             record["status"] = "timeout"
+            if self.settings.public_demo:
+                logger.warning("agent_tool_timeout tool=%s deadline_s=%.2f elapsed_ms=%.0f",
+                               tool_name, self.settings.agent_tool_timeout_seconds,
+                               (perf_counter() - started) * 1000)
             if event is not None:
                 event["outcome"] = "timeout"
             return tool_result({"error": "Document tool timed out."}, error=True)

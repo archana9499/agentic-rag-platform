@@ -1,6 +1,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
+from time import sleep
 from unittest.mock import AsyncMock
 from uuid import UUID
 
@@ -304,6 +305,43 @@ def test_public_agent_failure_diagnostics_and_ledger(public, monkeypatch, caplog
         assert "agent_provider_response status=incomplete reason=max_output_tokens" in caplog.text
     with demo.store.connect() as db:
         assert db.execute("SELECT actual FROM demo_usage").fetchone()[0] == 32616
+
+
+def test_public_agent_allows_slow_qdrant_query_within_its_http_timeout(public, monkeypatch, caplog):
+    app, client, _ = public
+    demo = app.state.demo
+    demo.settings = demo.settings.model_copy(update={"demo_live_ai": True})
+    assert app.state.agent.settings.agent_tool_timeout_seconds == 16
+    query = app.state.retrieval.vectors.search
+
+    def slow_query(*args):
+        sleep(12.25)  # Past the old MCP deadline, below the Qdrant client's 15 seconds.
+        return query(*args)
+
+    monkeypatch.setattr(app.state.retrieval.vectors, "search", slow_query)
+    sends = []
+
+    def wire(request):
+        if request.url.path.endswith("/input_tokens"):
+            return counter()
+        payload = json.loads(request.content)
+        sends.append(payload["tool_choice"])
+        if len(sends) == 1:
+            return provider_response([{"type": "function_call", "name": "search_documents",
+                                       "id": "fc_fixture", "call_id": "call_fixture",
+                                       "arguments": '{"query":"garden beds"}'}])
+        return provider_response(message('{"status":"answered","answer":"There are twelve beds [1]."}'))
+
+    app.state.agent.client = openai.AsyncOpenAI(api_key="fixture", max_retries=0, http_client=httpx2.AsyncClient(
+        transport=AsyncGate(httpx2.MockTransport(wire))))
+    result = client.post("/api/v1/agent/chat", json={"question": "How many beds are in the garden?"},
+                         headers={"Origin": ORIGIN})
+    assert result.status_code == 200 and result.json()["status"] == "answered"
+    assert result.json()["citations"][0]["page_number"] == 1
+    tool, = result.json()["tools"]
+    assert tool["name"] == "search_documents" and tool["status"] == "ok" and tool["latency_ms"] > 12_000
+    assert sends == [{"type": "function", "name": "search_documents"}, "none"]
+    assert "public_search_slow phase=qdrant_query" in caplog.text
 
 
 def test_public_standard_retrieval_failure_releases_unused_provider_reservation(public, monkeypatch):
