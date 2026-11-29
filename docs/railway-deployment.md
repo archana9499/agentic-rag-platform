@@ -31,10 +31,12 @@ flowchart LR
 | `APP_LLM_MODEL` | `gpt-6-luna`, required by the optional live gate |
 | `APP_LANGFUSE_ENABLED` | `false` |
 | `APP_DEMO_DAILY_BUDGET_USD` | `0.50`, proposed and inactive while live AI is paused |
-| `APP_DEMO_SESSION_AI_LIMIT` | `6` workflow requests per UTC day |
+| `APP_DEMO_SESSION_AI_LIMIT` | `20` workflow requests per workspace per UTC day |
 | `APP_DEMO_IP_AI_LIMIT` | `16` workflow requests per peer per UTC day |
 | `APP_DEMO_SESSION_LIMIT` | `50` persisted anonymous workspaces |
 | `APP_DEMO_TTL_SECONDS` | `3600` seconds from creation |
+
+Comparison counts as two workflows against both quotas. The peer quota and shared budget can block a request before the workspace reaches 20. If you want a single peer to be eligible to use all 20 in one UTC day, set `APP_DEMO_IP_AI_LIMIT=20` or retain an existing value of at least 20. Leave the network quota at 16 to preserve that tighter limit. Visitors may share a peer quota when Railway proxies their requests.
 
 5. Set Aurora's health-check path to `/readyz`. Allow at least 300 seconds for the first startup. It needs private Qdrant connectivity and the pinned MiniLM embedding files. A cold volume can download the existing pinned revision from Hugging Face at startup. Once staged on the volume, set `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` if the full cache is present. No OpenAI key or inference is needed to initialise synthetic samples. Readiness stays unavailable until startup succeeds.
 6. Confirm the public URL serves the workspace and `/readyz`, sample search works, the technical report opens, and a private browser window cannot see a disposable upload from another window. Confirm Qdrant has no public route.

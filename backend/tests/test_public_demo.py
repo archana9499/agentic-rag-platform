@@ -10,6 +10,7 @@ import openai
 import pymupdf
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
 from app.chat.llm import ChatError
 from app.core.config import Settings
@@ -105,18 +106,20 @@ def test_budget_reservation_is_atomic_and_persistent(public):
         try:
             return demo.reserve("owner", "peer", 1)
         except ChatError as exc:
-            assert exc.code == "demo_allowance"
+            assert exc.code == "demo_usage_pending"
 
     with ThreadPoolExecutor(max_workers=5) as pool:
         admitted = [ticket for ticket in pool.map(reserve, range(5)) if ticket]
     assert len(admitted) == 1
     replacement = type(demo)(demo.settings, demo.documents, demo.retrieval)
     assert replacement.store.database == demo.store.database
-    with pytest.raises(ChatError, match="allowance"):
+    with pytest.raises(ChatError, match="earlier usage") as pending:
         replacement.reserve("different", "peer", 1)
+    assert pending.value.code == "demo_usage_pending"
     replacement.reconcile(admitted[0], 0.002)
-    with pytest.raises(ChatError, match="allowance"):
+    with pytest.raises(ChatError, match="shared AI budget") as budget:
         replacement.reserve("different", "peer", 1)
+    assert budget.value.code == "demo_daily_budget"
 
     with replacement.store.connect() as db:
         assert db.execute("SELECT actual FROM demo_usage").fetchone()[0] == 2_000_000
@@ -145,7 +148,8 @@ def test_demo_ai_scopes_both_modes_and_reports_exhaustion(public, monkeypatch):
         assert fake.await_args.args[2].document_ids == [UUID(sample["id"])]
     demo.settings = demo.settings.model_copy(update={"demo_daily_budget_usd": 0.001})
     blocked = client.post("/api/v1/agent/chat", json={"question": "What evidence is available?"}, headers={"Origin": ORIGIN})
-    assert blocked.status_code == 429 and blocked.json()["code"] == "demo_allowance"
+    assert blocked.status_code == 429 and blocked.json()["code"] == "demo_daily_budget"
+    assert "shared AI budget" in blocked.json()["detail"] and "midnight UTC" in blocked.json()["detail"]
     assert fake.await_count == 2
 
 
@@ -175,7 +179,8 @@ def test_compare_reserves_both_legs_and_stops_when_accounting_is_uncertain(publi
         }, 200
 
     monkeypatch.setattr("app.core.demo.execute_application", execute)
-    assert client.post(route, json=body, headers=headers).status_code == 429
+    rejected = client.post(route, json=body, headers=headers)
+    assert rejected.status_code == 429 and rejected.json()["code"] == "demo_daily_budget"
     assert seen == []
     demo.settings = demo.settings.model_copy(update={"demo_daily_budget_usd": 0.50})
     result = client.post(route, json=body, headers=headers)
@@ -186,7 +191,8 @@ def test_compare_reserves_both_legs_and_stops_when_accounting_is_uncertain(publi
     with demo.store.connect() as db:
         row, = db.execute("SELECT reserved,actual,workflows FROM demo_usage")
         assert tuple(row) == (reservation(3), None, 2)
-    assert client.post(route, json=body, headers=headers).status_code == 429
+    rejected = client.post(route, json=body, headers=headers)
+    assert rejected.status_code == 429 and rejected.json()["code"] == "demo_usage_pending"
     assert seen == ["standard", "agent"]
 
 
@@ -267,4 +273,51 @@ def test_public_standard_retrieval_failure_releases_unused_provider_reservation(
         assert failure.status_code == 503
     with demo.store.connect() as db:
         assert [tuple(row) for row in db.execute("SELECT actual,workflows FROM demo_usage")] == [(0, 1), (0, 1)]
+
+
+def test_visitor_limit_environment_validation(monkeypatch):
+    monkeypatch.setenv("APP_DEMO_SESSION_AI_LIMIT", "20")
+    assert Settings(_env_file=None).demo_session_ai_limit == 20
+    for invalid in ("0", "21"):
+        monkeypatch.setenv("APP_DEMO_SESSION_AI_LIMIT", invalid)
+        with pytest.raises(ValidationError, match="demo_session_ai_limit"):
+            Settings(_env_file=None)
+
+
+def test_raised_visitor_limit_counts_existing_usage_and_both_comparison_legs(public):
+    app, _, _ = public
+    demo = app.state.demo
+    demo.settings = demo.settings.model_copy(update={"demo_session_ai_limit": 6, "demo_ip_ai_limit": 30})
+    for _ in range(6):
+        demo.reconcile(demo.reserve("owner", "peer", 1), 0)
+    with pytest.raises(ChatError) as old_limit:
+        demo.reserve("owner", "peer", 1)
+    assert old_limit.value.code == "demo_visitor_limit"
+
+    demo.settings = demo.settings.model_copy(update={"demo_session_ai_limit": 20})
+    for _ in range(6):
+        demo.reconcile(demo.reserve("owner", "peer", 3, workflows=2), 0)
+    demo.reconcile(demo.reserve("owner", "peer", 1), 0)
+    with pytest.raises(ChatError, match="midnight UTC") as comparison:
+        demo.reserve("owner", "peer", 3, workflows=2)
+    assert comparison.value.code == "demo_visitor_limit"
+    demo.reconcile(demo.reserve("owner", "peer", 1), 0)
+    with pytest.raises(ChatError, match="20 workflows") as visitor:
+        demo.reserve("owner", "peer", 1)
+    assert visitor.value.code == "demo_visitor_limit"
+    demo.reconcile(demo.reserve("other-owner", "peer", 1), 0)
+    with demo.store.connect() as db:
+        assert db.execute("SELECT SUM(workflows) FROM demo_usage WHERE owner = 'owner'").fetchone()[0] == 20
+
+
+def test_network_quota_remains_shared_across_visitors(public):
+    app, _, _ = public
+    demo = app.state.demo
+    demo.settings = demo.settings.model_copy(update={"demo_session_ai_limit": 20, "demo_ip_ai_limit": 16})
+    for number in range(16):
+        demo.reconcile(demo.reserve(f"visitor-{number}", "shared-peer", 1), 0)
+    with pytest.raises(ChatError, match="network allowance renews at midnight UTC") as network:
+        demo.reserve("new-visitor", "shared-peer", 1)
+    assert network.value.code == "demo_network_limit"
+    demo.reconcile(demo.reserve("new-visitor", "another-peer", 1), 0)
 

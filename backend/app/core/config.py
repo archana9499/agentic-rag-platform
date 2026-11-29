@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     demo_origin: str | None = None
     demo_live_ai: bool = False
     demo_daily_budget_usd: float = Field(default=0.50, gt=0, le=100, allow_inf_nan=False)
-    demo_session_ai_limit: int = Field(default=6, ge=1, le=6)
+    demo_session_ai_limit: int = Field(default=20, ge=1, le=20)
     demo_ip_ai_limit: int = Field(default=16, ge=1, le=1000)
     demo_session_limit: int = Field(default=50, ge=1, le=1000)
     demo_ttl_seconds: int = Field(default=3600, ge=60, le=86400)

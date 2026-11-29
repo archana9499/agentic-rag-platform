@@ -225,7 +225,24 @@ class Demo:
                 reasons.append("network_limit")
             if reasons:
                 logger.warning("Demo admission denied reasons=%s", ",".join(reasons))
-                raise ChatError(429, "demo_allowance", "The demo AI allowance is unavailable or used up. Search and Evaluation are still available.")
+                if unresolved:
+                    code = "demo_usage_pending"
+                    message = ("AI is paused while earlier usage is being verified. Try again after the "
+                               "usage is resolved or after midnight UTC.")
+                elif "daily_budget" in reasons:
+                    code = "demo_daily_budget"
+                    message = ("There is too little left in today's shared AI budget for this request. "
+                               "The budget renews at midnight UTC.")
+                elif "visitor_limit" in reasons:
+                    code = "demo_visitor_limit"
+                    message = ("This workspace has too few AI workflows left for this request. "
+                               f"Its allowance of {self.settings.demo_session_ai_limit} workflows renews "
+                               "at midnight UTC. Comparison uses two workflows.")
+                else:
+                    code = "demo_network_limit"
+                    message = ("This network has too little AI allowance left for this request. "
+                               "The network allowance renews at midnight UTC.")
+                raise ChatError(429, code, message + " Search and Evaluation are still available.")
             db.execute("INSERT INTO demo_usage VALUES (?,?,?,?,?,NULL,?)", (attempt, day, owner, ip, amount, workflows))
         return attempt
 
