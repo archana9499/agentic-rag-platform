@@ -109,6 +109,10 @@ class Demo:
                 ids = {UUID(document["id"])}
         for document_id in ids:
             self.retrieval.index(document_id)
+        # A healthy persisted index skips encoding during startup. Make sure the
+        # first visitor's MCP tool deadline never includes loading the model.
+        if self.retrieval.embeddings.model is None:
+            self.retrieval.embeddings.encode(["Aurora Community Garden"])
 
     def owned(self, owner):
         with self.store.connect() as db:

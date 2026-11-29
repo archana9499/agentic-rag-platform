@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from time import sleep
@@ -407,4 +408,32 @@ def test_network_quota_remains_shared_across_visitors(public):
         demo.reserve("new-visitor", "shared-peer", 1)
     assert network.value.code == "demo_network_limit"
     demo.reconcile(demo.reserve("new-visitor", "another-peer", 1), 0)
+
+
+def test_mcp_console_probe_is_read_only_and_uses_workspace_scope(public):
+    from scripts.diagnose_public_mcp import ReadOnlyStore, document_scope
+
+    app, client, _ = public
+    sample, = client.get("/documents").json()
+    private = upload(client, pdf()).json()["id"]
+    other = upload(TestClient(app), pdf()).json()["id"]
+    store = ReadOnlyStore(app.state.settings.storage_dir, demo=True)
+    assert document_scope(store) == {UUID(sample["id"])}
+    scope = document_scope(store, client.cookies["aurora_workspace"])
+    assert scope == {UUID(sample["id"]), UUID(private)} and UUID(other) not in scope
+    with pytest.raises(ValueError, match="Workspace session is unavailable"):
+        document_scope(store, "x" * 43)
+    with store.connect() as db, pytest.raises(sqlite3.OperationalError, match="readonly"):
+        db.execute("UPDATE demo_usage SET actual = 0")
+
+
+def test_restored_public_sample_warms_embedding_before_readiness_without_reindexing(public):
+    app, _, vectors = public
+    embeddings = app.state.retrieval.embeddings
+    writes = vectors.writes
+    point_ids = set(vectors.points)
+    embeddings.model = None  # The persistent index survives a fresh application process.
+    app.state.demo.seed()
+    assert embeddings.model is not None
+    assert vectors.writes == writes and set(vectors.points) == point_ids
 
