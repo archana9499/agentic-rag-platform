@@ -280,10 +280,34 @@ def test_pinned_grant_and_exclusive_sdk_clients(tmp_path, no_sockets):
     assert len(sends)==3
 
 
-def test_locked_smoke_dispatch_and_usage(tmp_path, no_sockets):
+@pytest.fixture
+def mock_smoke_config():
+    from evaluation.synthetic_smoke import PLACEHOLDER
+
+    question = "What is the synthetic Lumen beacon color?"
+    base = dict(model=MODEL, max_output_tokens=700, store=False, truncation="disabled")
+    tool = dict(type="function", name="get_fixture", parameters={
+        "type": "object", "properties": {}, "additionalProperties": False,
+    })
+    return {
+        "pricing_sha256": hashlib.sha256(b"mock pricing fixture").hexdigest(),
+        "requests": {
+            "standard": {**base, "input": question},
+            "agent_initial": {**base, "input": question, "tools": [tool]},
+            "agent_continuation": {**base, "input": [
+                {"role": "user", "content": question},
+                {"type": "function_call", "name": "get_fixture", "call_id": PLACEHOLDER, "arguments": "{}"},
+                {"type": "function_call_output", "call_id": PLACEHOLDER,
+                 "output": "S1: The synthetic Lumen beacon color is teal."},
+            ]},
+        },
+    }
+
+
+def test_locked_smoke_dispatch_and_usage(tmp_path, no_sockets, mock_smoke_config):
     from evaluation import synthetic_smoke as smoke
 
-    config = smoke.load_lock()
+    config = mock_smoke_config
     plan, terms = smoke.make_plan(config)
     grant = Grant("mock", "synthetic", digest(asdict(plan)), int(time()) + 60, True, True)
     journal = Journal(tmp_path / "smoke.sqlite")
@@ -316,13 +340,13 @@ def test_locked_smoke_dispatch_and_usage(tmp_path, no_sockets):
     assert len(sent) == 3
 
 
-def test_locked_smoke_refuses_real_transport_before_approval(tmp_path, no_sockets, monkeypatch):
+def test_locked_smoke_refuses_real_transport_before_approval(tmp_path, no_sockets, monkeypatch, mock_smoke_config):
     from evaluation import synthetic_smoke as smoke
 
     monkeypatch.setattr(smoke, "APPROVED_EVENT_SHA256", None)
     with pytest.raises(Denied, match="approval"):
         no_sockets.run_until_complete(smoke.main())
-    config = smoke.load_lock()
+    config = mock_smoke_config
     plan, terms = smoke.make_plan(config)
     grant = Grant("forged", "synthetic", digest(asdict(plan)), int(time()) + 60, True, True)
     with pytest.raises(Denied, match="approval"):
