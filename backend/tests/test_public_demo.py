@@ -319,7 +319,12 @@ def test_public_agent_failure_diagnostics_and_ledger(public, monkeypatch, caplog
     (claim_draft(status="insufficient_evidence"), "genuine"),
     (claim_draft(("Compulsions cure OCD.", [1])), "unsupported_claim"),
     (claim_draft(("Compulsions are repeated actions.", [1]), ("Compulsions cure OCD.", [1])),
-     "unsupported_claim"),
+     "retained"),
+    (claim_draft(("OCD involves distressing obsessions and repeated behaviors.", [1, 2],
+                  ["They can be distressing.", "Compulsions are repeated actions."])), "extractive"),
+    (claim_draft(("Compulsions cure OCD.", [1], ["They can be distressing."])), "extractive"),
+    (claim_draft(("They can be distressing.", [2])), "unsupported_claim"),
+    (claim_draft(("Contamination concerns", [3]), status="partial"), "partial"),
     (claim_draft(("unwanted experiences.", [1])), "unsupported_claim"),
     (claim_draft(("Compulsions are repeated actions.", [99])), "invalid_citations"),
     (claim_draft(("Compulsions are repeated actions.", [1, 1])), "invalid_claim"),
@@ -330,7 +335,7 @@ def test_public_agent_failure_diagnostics_and_ledger(public, monkeypatch, caplog
 ])
 def test_public_workbook_structured_grounding(public, caplog, mode, draft, expected):
     from app.chat.application import GROUNDING_ABSTENTION
-    from app.chat.claims import GAP
+    from app.chat.claims import GAP, UNVERIFIED_GAP
 
     app, client, _ = public
     app.state.demo.settings = app.state.demo.settings.model_copy(update={"demo_live_ai": True})
@@ -338,6 +343,10 @@ def test_public_workbook_structured_grounding(public, caplog, mode, draft, expec
         document.new_page().insert_textbox(pymupdf.Rect(50, 50, 540, 450),
             "Obsessions are unwanted experiences (e.g. intrusive thoughts). They can be distressing. "
             "Compulsions are repeated actions. They can include checking.")
+        document.new_page().insert_textbox(pymupdf.Rect(50, 50, 540, 450),
+            "Compulsions are repeated actions. Examples include cleaning and checking.")
+        document.new_page().insert_textbox(pymupdf.Rect(50, 50, 540, 450),
+            "Types of OCD\n- Contamination concerns\n- Symmetry concerns")
         workbook = document.tobytes()
     doc = upload(client, workbook).json()["id"]
     assert client.post(f"/documents/{doc}/index", headers={"Origin": ORIGIN}).status_code == 200
@@ -367,7 +376,7 @@ def test_public_workbook_structured_grounding(public, caplog, mode, draft, expec
     assert len(sends) == expected_sends
     fmt = sends[-1]["text"]["format"]
     assert fmt["strict"] and fmt["schema"]["properties"]["claims"]["type"] == "array"
-    assert "Copy a complete, relevant sentence verbatim" in sends[-1]["instructions"]
+    assert "supporting_quotes" in sends[-1]["instructions"]
     if mode == "agent" and expected == "malformed":
         assert result.status_code == 503 and "Old unstructured answer" not in result.text
     else:
@@ -375,9 +384,16 @@ def test_public_workbook_structured_grounding(public, caplog, mode, draft, expec
         data = result.json()
         if expected in {"answered", "partial"}:
             assert data["status"] == "answered" and data["citations"][0]["document_id"] == doc
-            assert data["answer"].count("[1]") == len(draft["claims"])
+            number = draft["claims"][0]["evidence_ids"][0]
+            assert data["answer"].count(f"[{number}]") == len(draft["claims"])
             assert (GAP in data["answer"]) is (expected == "partial")
             assert not data["grounding_rejected"]
+        elif expected in {"retained", "extractive"}:
+            assert data["status"] == "answered" and UNVERIFIED_GAP in data["answer"]
+            assert "Compulsions cure OCD" not in data["answer"]
+            assert "OCD involves distressing obsessions and repeated behaviors" not in data["answer"]
+            if len(draft["claims"][0]["evidence_ids"]) == 2:
+                assert {citation["page_number"] for citation in data["citations"]} == {1, 2}
         else:
             assert data["status"] == "insufficient_evidence" and data["citations"] == []
             assert data["grounding_rejected"] is (expected != "genuine")

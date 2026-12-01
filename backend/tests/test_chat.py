@@ -1,7 +1,7 @@
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import httpx2
@@ -28,7 +28,9 @@ def hit(text="The policy requires 30 days.", page=5):
 
 
 def claim_draft(*claims, status="answered"):
-    return {"status": status, "claims": [{"text": text, "evidence_ids": ids} for text, ids in claims]}
+    return {"status": status, "claims": [{"text": claim[0], "evidence_ids": claim[1],
+                                         "supporting_quotes": claim[2] if len(claim) == 3 else [claim[0]] * len(claim[1])}
+                                        for claim in claims]}
 
 
 def generated(text, ids=(1,), status="answered"):
@@ -318,6 +320,36 @@ def test_model_abstention_and_retrieval_outage(chat):
     search.side_effect = VectorError("Qdrant could not complete the request.")
     assert client.post("/api/chat", json={"question": "Question?"}).status_code == 503
     generate.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["standard", "agent"])
+def test_possessive_follow_up_rewrites_before_scoped_retrieval(chat, monkeypatch, mode):
+    client, _, search, generate = chat
+    state = client.app.state
+    source = search.return_value["results"][0]["document_id"]
+    question = "What are its symptoms?"
+    route = "/api/v1/agent/chat" if mode == "agent" else "/api/v1/chat"
+    rewrite = Mock(return_value=Generation('{"query":"What are the symptoms of condition X?"}', "fixture"))
+    monkeypatch.setattr(state.chat.llm, "rewrite", rewrite)
+    assert client.post(route, json={"question": question}).json()["needs_clarification"]
+    rewrite.assert_not_called()
+    search.assert_not_called()
+    proxy = AsyncMock(return_value=({
+        "api_version": "1", "conversation_id": None, "status": "insufficient_evidence",
+        "answer": "No scoped evidence.", "citations": [], "tools": [], "tool_call_count": 0,
+        "model": "fixture", "prompt_version": "fixture", "configuration": {},
+        "retrieval_ms": 0, "generation_ms": 0, "total_ms": 0, "error": None,
+    }, 200))
+    monkeypatch.setattr(state.agent, "ask", proxy)
+    monkeypatch.setattr(state.documents.store, "scoped_list", lambda *_: [{"document_id": source}])
+    result = client.post(route, json={"question": question, "document_ids": [source],
+        "conversation_id": str(uuid4()), "history": [{"question": "What is condition X?", "answer": "Prior text [1]."}]})
+    assert result.status_code == 200
+    if mode == "agent":
+        assert proxy.await_args.args[:2] == ("What are the symptoms of condition X?", [UUID(source)])
+    else:
+        assert search.call_args.args[:3] == ("What are the symptoms of condition X?", 8, [UUID(source)])
+        assert "Prior text" not in generate.call_args.args[0]
 
 
 def test_validation_and_provider_error(chat):

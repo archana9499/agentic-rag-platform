@@ -35,6 +35,8 @@ PERSONAL = re.compile(
     r"remember (?:that |this: )?my\b)", re.I,
 )
 REFERENCE = re.compile(
+    r"^(?:(?:what|which|where|when|how|why)\s+(?:is|are|was|were)|(?:explain|describe|list))"
+    r"\s+(?:its|their)\s+\w+|"
     r"\b(?:is|are|was|were|does|do|did|can|could|would|should)\s+(?:it|they|this|that|these|those)\b|"
     r"\b(?:causes?|treats?|diagnoses?|affects?|explain|describe)\s+(?:it|them|that)\b|"
     r"^(?:and\b|(?:explain|describe|expand on)\s+the\s+(?:first|second|last|previous)\b)", re.I,

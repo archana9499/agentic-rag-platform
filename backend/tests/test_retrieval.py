@@ -356,7 +356,7 @@ def test_chat_uses_existing_retrieval_filters_and_provenance(stack, monkeypatch)
     def generate(prompt_input):
         assert json.loads(prompt_input)["evidence"] == [{"id": 1, "text": "Cats are mammals."}]
         return Generation(
-            '{"status":"answered","claims":[{"text":"Cats are mammals.","evidence_ids":[1]}]}', "test-model",
+            '{"status":"answered","claims":[{"text":"Cats are mammals.","evidence_ids":[1],"supporting_quotes":["Cats are mammals."]}]}', "test-model",
         )
 
     monkeypatch.setattr(client.app.state.chat.llm, "generate", generate)

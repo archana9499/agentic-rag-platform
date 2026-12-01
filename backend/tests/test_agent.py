@@ -183,7 +183,7 @@ def test_sdk_runner_uses_mcp_over_multiple_turns(platform, monkeypatch):
     assert len(tools) == 3 and all(item.parent.span_id == agent.context.span_id for item in tools)
     assert data["trace_id"] == f"{root.context.trace_id:032x}"
     assert "Compare retention." not in str([item.attributes for item in spans])
-    assert data["status"] == "answered" and data["prompt_version"] == "document_claims_v1"
+    assert data["status"] == "answered" and data["prompt_version"] == "document_claims_v2"
     assert [tool["name"] for tool in data["tools"]] == [
         "list_documents", "search_documents", "get_document_page",
     ]

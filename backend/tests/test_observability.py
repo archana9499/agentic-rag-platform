@@ -44,7 +44,7 @@ def test_metadata_only_correlation_and_score_attachment(tmp_path, monkeypatch):
 
     monkeypatch.setattr(app.state.retrieval, "search", search)
     monkeypatch.setattr(app.state.chat.llm, "generate", lambda _: Generation(
-        '{"status":"answered","claims":[{"text":"PRIVATE EXCERPT.","evidence_ids":[1]}]}', "test",
+        '{"status":"answered","claims":[{"text":"PRIVATE EXCERPT.","evidence_ids":[1],"supporting_quotes":["PRIVATE EXCERPT."]}]}', "test",
         {"input_tokens": 10, "output_tokens": 4},
     ))
     with TestClient(app) as client:
