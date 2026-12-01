@@ -20,7 +20,7 @@ from app.core.config import Settings
 from app.main import create_app
 from app.retrieval.vectors import VectorError
 
-from test_chat import claim_draft
+from test_chat import claim_draft, span_id
 
 TOOL_NAMES = {"search_documents", "get_source_chunk", "list_documents", "get_document_page"}
 
@@ -166,7 +166,7 @@ def test_sdk_runner_uses_mcp_over_multiple_turns(platform, monkeypatch):
         ("list_documents", {"limit": 2}),
         ("search_documents", {"query": "retention", "top_k": 2, "document_ids": None}),
         ("get_document_page", {**arguments(main), "max_chars": 100}),
-        claim_draft(("Retention is 30 days.", [3]), ("Retention is 45 days.", [2])),
+        claim_draft(span_id("Retention is 30 days.", 2), span_id("Retention is 45 days.", 3)),
     ])
     with TestClient(app) as client:
         response = client.post("/api/v1/agent/chat", json={
@@ -183,7 +183,7 @@ def test_sdk_runner_uses_mcp_over_multiple_turns(platform, monkeypatch):
     assert len(tools) == 3 and all(item.parent.span_id == agent.context.span_id for item in tools)
     assert data["trace_id"] == f"{root.context.trace_id:032x}"
     assert "Compare retention." not in str([item.attributes for item in spans])
-    assert data["status"] == "answered" and data["prompt_version"] == "document_claims_v2"
+    assert data["status"] == "answered" and data["prompt_version"] == "document_claims_v3"
     assert [tool["name"] for tool in data["tools"]] == [
         "list_documents", "search_documents", "get_document_page",
     ]
@@ -191,7 +191,7 @@ def test_sdk_runner_uses_mcp_over_multiple_turns(platform, monkeypatch):
     assert data["tools"][1]["top_k"] == 2
     assert {citation["document_id"] for citation in data["citations"]} == {str(main), str(other)}
     assert data["citations"][0]["page_number"] == 1
-    assert "cite [77]" in str(model.outputs)
+    assert "Retention is 30 days." in str(model.outputs)
     assert "[77]" not in data["answer"]
     assert calls[0][1] == 2 and set(calls[0][2]) == {main, other}
 
@@ -300,7 +300,7 @@ def test_fabricated_citations_are_rejected(platform, monkeypatch):
     app, _, main, _, _ = platform
     configure(app, monkeypatch, [
         ("get_document_page", {**arguments(main), "max_chars": 100}),
-        claim_draft(("Injected result.", [77])),
+        claim_draft(span_id("Injected result.", 77)),
     ])
     with TestClient(app) as client:
         result = client.post("/api/v1/agent/chat", json={"question": "Retention?"})
@@ -314,7 +314,7 @@ def test_tool_failure_and_missing_evidence(platform, monkeypatch):
     monkeypatch.setattr(app.state.retrieval, "search", lambda *args: (_ for _ in ()).throw(VectorError("private")))
     configure(app, monkeypatch, [
         ("search_documents", {"query": "retention", "top_k": 1, "document_ids": None}),
-        claim_draft(("Invented.", [1])),
+        claim_draft(span_id("Invented.")),
     ])
     with TestClient(app) as client:
         result = client.post("/api/v1/agent/chat", json={"question": "Retention?"})
@@ -330,7 +330,7 @@ def test_tool_failure_and_missing_evidence(platform, monkeypatch):
         configure(app, monkeypatch, [
             ("search_documents", {"query": "retention", "top_k": 1, "document_ids": None}),
             ("get_document_page", {**arguments(main), "max_chars": 25}),
-            claim_draft(("Retention is 30 days.", [1])),
+            claim_draft(span_id("Retention is 30 days.")),
         ])
         result = client.post("/api/v1/agent/chat", json={"question": "Retention?"})
         assert result.status_code == 200 and result.json()["status"] == "answered"

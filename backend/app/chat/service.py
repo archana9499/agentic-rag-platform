@@ -6,7 +6,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from app.chat.claims import CLAIMS_FORMAT, CLAIMS_INSTRUCTIONS, CLAIMS_VERSION, ClaimAnswer, render_claims
+from app.chat.claims import (CLAIMS_FORMAT, CLAIMS_INSTRUCTIONS, CLAIMS_VERSION, ClaimAnswer,
+                             evidence_spans, offered_spans, render_claims)
 from app.chat.llm import ChatError, LLMService
 from app.chat.prompts import INSTRUCTIONS, OUTPUT_FORMAT, VERSION, application_answer, user_input
 from app.core.config import Settings
@@ -59,14 +60,21 @@ class ChatService:
             if not hit["text"].strip():
                 continue
             number = len(context) + 1
-            candidate = {"id": number, "text": hit["text"]}
+            registered = {**source, "citation_id": number, "excerpt": hit["text"]}
+            if application_answer.get():
+                spans = evidence_spans(registered)
+                if not spans:
+                    continue
+                candidate = {"id": number, "spans": offered_spans(spans)}
+            else:
+                candidate = {"id": number, "text": hit["text"]}
             proposed = user_input(question, [*context, candidate])
             if budget_overhead + len(proposed.encode()) > self.settings.chat_context_tokens:
                 continue
             context.append(candidate)
             prompt_input = proposed
             evidence[-1]["citation_id"] = number
-            sources.append({**source, "citation_id": number, "excerpt": hit["text"]})
+            sources.append(registered)
         return sources, evidence, prompt_input
 
     def ask(

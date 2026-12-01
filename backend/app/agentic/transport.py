@@ -11,6 +11,8 @@ from anyio import fail_after
 from mcp.types import CallToolResult, TextContent
 
 from app.agentic.tools import DocumentList, SearchResult, Source
+from app.chat.claims import evidence_spans, offered_spans
+from app.chat.prompts import application_answer
 from app.core.config import Settings
 from app.core.observability import Observability, span, traced
 
@@ -82,18 +84,28 @@ class DocumentConnection(MCPServerStreamableHttp):
             return data
         identity = (source.source_id, source.char_start, source.char_end, source.text)
         number = self.identifiers.get(identity)
-        if number is None:
-            cost = len(json.dumps(data, ensure_ascii=False).encode())
+        number = number if number is not None else len(self.evidence) + 1
+        registered = {
+            **{key: value for key, value in data.items() if key != "text"},
+            "citation_id": number, "excerpt": source.text,
+        }
+        if application_answer.get():
+            spans = evidence_spans(registered)
+            if not spans:
+                return None
+            outbound = {key: value for key, value in registered.items() if key != "excerpt"}
+            outbound["spans"] = offered_spans(spans)
+        else:
+            outbound = {**data, "citation_id": number}
+        if identity not in self.identifiers:
+            budget_data = outbound if application_answer.get() else data
+            cost = len(json.dumps(budget_data, ensure_ascii=False).encode())
             if self.evidence_bytes + cost > self.settings.chat_context_tokens:
                 return None
-            number = len(self.evidence) + 1
             self.identifiers[identity] = number
             self.evidence_bytes += cost
-            self.evidence[number] = {
-                **{key: value for key, value in data.items() if key != "text"},
-                "citation_id": number, "excerpt": source.text,
-            }
-        return {**data, "citation_id": number}
+            self.evidence[number] = registered
+        return outbound
 
     async def call_tool(self, tool_name, arguments, meta=None):
         with span("mcp.tool", tool=tool_name if tool_name in TOOL_OUTPUTS else "unknown") as observation:
