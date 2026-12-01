@@ -6,8 +6,9 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from app.chat.claims import CLAIMS_FORMAT, CLAIMS_INSTRUCTIONS, CLAIMS_VERSION, ClaimAnswer, render_claims
 from app.chat.llm import ChatError, LLMService
-from app.chat.prompts import FORMATTING, INSTRUCTIONS, OUTPUT_FORMAT, VERSION, application_answer, user_input
+from app.chat.prompts import INSTRUCTIONS, OUTPUT_FORMAT, VERSION, application_answer, user_input
 from app.core.config import Settings
 from app.core.observability import traced
 from app.retrieval.service import RetrievalService
@@ -16,6 +17,7 @@ INSUFFICIENT = "I don’t have enough evidence in the selected documents to answ
 BRACKETS = re.compile(r"\[([^\[\]\r\n]*)\]")
 FRAMING_ALLOWANCE = 128
 FIXED_PROMPT_COST = len(INSTRUCTIONS.encode()) + len(json.dumps(OUTPUT_FORMAT).encode()) + FRAMING_ALLOWANCE
+CLAIMS_PROMPT_COST = len(CLAIMS_INSTRUCTIONS.encode()) + len(json.dumps(CLAIMS_FORMAT).encode()) + FRAMING_ALLOWANCE
 
 
 class ModelAnswer(BaseModel):
@@ -50,7 +52,7 @@ class ChatService:
         evidence = []
         context = []
         prompt_input = user_input(question, context)
-        budget_overhead = FIXED_PROMPT_COST + (len(FORMATTING.encode()) if application_answer.get() else 0)
+        budget_overhead = CLAIMS_PROMPT_COST if application_answer.get() else FIXED_PROMPT_COST
         for hit in hits:
             source = {key: value for key, value in hit.items() if key != "text"}
             evidence.append({**source, "citation_id": None, "excerpt": hit["text"]})
@@ -81,6 +83,8 @@ class ChatService:
             if any(str(hit["document_id"]) not in allowed for hit in hits):
                 raise ChatError(502, "invalid_source_scope", "Retrieval returned evidence outside the selected scope.")
         sources, evidence, prompt_input = self.assemble(question, hits)
+        version = CLAIMS_VERSION if application_answer.get() else VERSION
+        budget_overhead = CLAIMS_PROMPT_COST if application_answer.get() else FIXED_PROMPT_COST
         response = {
             "api_version": "1",
             "conversation_id": conversation_id,
@@ -92,13 +96,12 @@ class ChatService:
             "configuration": result["configuration"],
             "generation_configuration": {
                 "requested_model": self.settings.llm_model,
-                "prompt_version": VERSION,
+                "prompt_version": version,
                 "temperature": self.settings.llm_temperature,
                 "max_output_tokens": self.settings.llm_max_output_tokens,
                 "context_token_budget": self.settings.chat_context_tokens,
                 "estimated_input_tokens_upper_bound": (
-                    FIXED_PROMPT_COST + len(prompt_input.encode())
-                    + (len(FORMATTING.encode()) if application_answer.get() else 0) if sources else 0
+                    budget_overhead + len(prompt_input.encode()) if sources else 0
                 ),
             },
             "retrieval_ms": result["retrieval_ms"],
@@ -113,18 +116,19 @@ class ChatService:
         response["model"] = generation.model
         response["token_usage"] = generation.token_usage
         response["usage_complete"] = generation.usage_complete
+        if application_answer.get():
+            try:
+                draft = ClaimAnswer.model_validate_json(generation.text)
+            except ValidationError:
+                return {**response, "grounding_rejection": "malformed_claim_response"}
+            return {**response, **render_claims(draft, sources, document_ids)}
         try:
             answer = ModelAnswer.model_validate_json(generation.text)
         except ValidationError:
             raise ChatError(502, "llm_invalid_response", "The answer service returned an invalid response.") from None
         if answer.status == "insufficient_evidence":
             return response
-        try:
-            identifiers = citation_ids(answer.answer, len(sources))
-        except ChatError:
-            if not application_answer.get():
-                raise
-            return {**response, "grounding_rejection": "invalid_citations"}
+        identifiers = citation_ids(answer.answer, len(sources))
         return {
             **response, "status": "answered", "answer": answer.answer.strip(),
             "citations": [sources[number - 1] for number in identifiers],

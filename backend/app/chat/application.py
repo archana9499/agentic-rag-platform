@@ -89,50 +89,11 @@ def usage_metrics(calls: list[Generation]) -> tuple[dict | None, float | None]:
     return totals, round(sum(costs), 10) if len(costs) == len(calls) else None
 
 
-GAP = "Evidence gap: The selected documents do not support the rest of the question."
 GROUNDING_ABSTENTION = (
-    "I couldn’t verify a citation for every claim in the answer. "
+    "I couldn’t verify the generated claims against their citations. "
     "Try asking about one specific point in the selected documents."
 )
-CITATION_MARKER = r"\[[1-9][0-9]{0,2}\]"
-MARKER = re.compile(CITATION_MARKER)
-POST_PUNCTUATION_MARKERS = re.compile(rf"([.!?;])[ \t]+({CITATION_MARKER}(?:[ \t]*{CITATION_MARKER})*)")
-CLAUSE_BOUNDARY = re.compile(r"(?<=;)\s+|(?<=[.!?])(?<!\b(?i:e\.g\.|i\.e\.))\s+(?=[*_“\"‘']*[A-Z])")
 grounding_logger = logging.getLogger("uvicorn.error.aurora.grounding")
-EXTERNAL = re.compile(
-    r"\b(?:beyond (?:the )?(?:retrieved|provided|available) evidence|"
-    r"from (?:general|medical|outside) knowledge|outside the (?:documents|evidence)|"
-    r"(?:not|isn't|aren't) (?:covered|supported|mentioned|documented))\b", re.I,
-)
-
-
-def grounding_failure(answer: str, citations: list[dict]) -> str | None:
-    lines = [line.strip() for line in answer.splitlines() if line.strip()]
-    partial = bool(lines and lines[-1] == GAP)
-    sources = {citation["citation_id"]: citation["excerpt"] for citation in citations}
-    for index, line in enumerate(lines):
-        if line == GAP and index == len(lines) - 1:
-            continue
-        if line.startswith("Evidence gap:"):
-            return "invalid_evidence_gap"
-        if EXTERNAL.search(line):
-            return "external_knowledge_disclaimer"
-        if re.fullmatch(r"#{1,6} [^.!?\[\]]{1,80}", line):
-            continue
-        content = re.sub(r"^(?:[-+*]|\d+\.)\s+", "", line)
-        # Bind post-punctuation markers to the preceding claim before finding clause boundaries.
-        content = POST_PUNCTUATION_MARKERS.sub(r" \2\1", content)
-        for clause in CLAUSE_BOUNDARY.split(content):
-            markers = list(MARKER.finditer(clause))
-            claim = " ".join(MARKER.sub("", clause).split()).strip(" *_\"“”.'!?")
-            if not claim or not markers or clause[markers[-1].end():].strip(" \t.!?;\"'”’*_"):
-                return "missing_claim_citation"
-            ids = [int(marker[0][1:-1]) for marker in markers]
-            if any(number not in sources for number in ids):
-                return "citation_not_mapped"
-            if partial and not any(claim in " ".join(sources[number].split()) for number in ids):
-                return "partial_excerpt_mismatch"
-    return None
 
 
 async def execute_application(mode, state, body):
@@ -211,12 +172,11 @@ async def _execute_application(mode, state, body):
                for item in result.get(field, [])):
             raise ChatError(502, "invalid_source_scope", "The answer service returned evidence outside the selected scope.")
     reason = result.pop("grounding_rejection", None)
-    if result["status"] == "answered":
-        reason = grounding_failure(result["answer"], result["citations"])
     if reason:
         grounding_logger.warning("grounding_failure reason=%s citation_count=%d mode=%s",
                                  reason, len(result["citations"]), mode)
-        result.update(status="insufficient_evidence", answer=GROUNDING_ABSTENTION, citations=[])
+        result.update(status="insufficient_evidence", answer=GROUNDING_ABSTENTION, citations=[],
+                      grounding_rejected=True)
     if result.get("generation_ms") or result.get("token_usage") is not None:
         calls.append(Generation("", result["model"], result.get("token_usage"), result.get("usage_complete", True)))
     usage, cost = usage_metrics(calls)

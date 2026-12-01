@@ -19,6 +19,7 @@ from app.core.config import Settings
 from app.core.luna import AsyncGate, MODEL, SyncGate
 from app.main import create_app
 from test_retrieval import FakeModel, FakeQdrant
+from test_chat import claim_draft
 from test_luna import counter, message, response as provider_response
 
 ORIGIN = "http://localhost:25180"
@@ -207,10 +208,10 @@ def test_public_agent_scoped_search_and_failed_answers_reconcile_known_usage(pub
     other = upload(guest, pdf()).json()["id"]
     assert guest.post(f"/documents/{other}/index", headers={"Origin": ORIGIN}).status_code == 200
     standard = iter([
-        '{"status":"answered","answer":"Unverified result [99]"}',
-        '{"status":"answered","answer":"There are twelve raised beds [1]."}',
+        json.dumps(claim_draft(("Unverified result.", [99]))),
+        json.dumps(claim_draft(("The trial garden has twelve raised beds.", [1]))),
     ])
-    agent = iter(["[99]", "[1]"])
+    agent = iter([99, 1])
     agent_choices = []
     continuations = []
 
@@ -234,7 +235,7 @@ def test_public_agent_scoped_search_and_failed_answers_reconcile_known_usage(pub
                                        "arguments": '{"query":"garden beds"}'}])
         continuations.append(body["input"])
         marker = next(agent)
-        return provider_response(message(json.dumps({"status": "answered", "answer": f"Twelve beds {marker}."})))
+        return provider_response(message(json.dumps(claim_draft(("The trial garden has twelve raised beds.", [marker])))))
 
     app.state.chat.llm.client = openai.OpenAI(api_key="fixture", max_retries=0, http_client=httpx2.Client(
         transport=SyncGate(httpx2.MockTransport(sync_wire))))
@@ -291,7 +292,7 @@ def test_public_agent_failure_diagnostics_and_ledger(public, monkeypatch, caplog
             return provider_response([{"type": "function_call", "name": "search_documents",
                                        "id": "fc_fixture", "call_id": "call_fixture",
                                        "arguments": '{"query":"garden beds"}'}])
-        data = provider_response(message(json.dumps({"status": "answered", "answer": f"{sensitive} [1]"}))).json()
+        data = provider_response(message(json.dumps(claim_draft((sensitive, [1]))))).json()
         if failure == "incomplete":
             data.update(status="incomplete", incomplete_details={"reason": "max_output_tokens"})
         return httpx2.Response(200, json=data)
@@ -311,40 +312,31 @@ def test_public_agent_failure_diagnostics_and_ledger(public, monkeypatch, caplog
 
 
 @pytest.mark.parametrize("mode", ["standard", "agent"])
-@pytest.mark.parametrize(("answer", "reason"), [
-    (
-        "### Obsessions and compulsions\n"
-        "Obsessions are unwanted experiences (e.g. Intrusive thoughts) [1]. They can be distressing [1].\n\n"
-        "- Compulsions are repeated actions. [1] They can include checking. [1]",
-        None,
-    ),
-    (
-        "Obsessions are unwanted experiences. [1] Compulsions cure OCD.",
-        "missing_claim_citation",
-    ),
-    ("Obsessions are unwanted experiences. They can be distressing. [1]", "missing_claim_citation"),
-    ("Obsessions are unwanted experiences. They can be distressing.", "invalid_citations"),
-    ("- Obsessions are unwanted experiences [1].\n- Compulsions are repeated actions.",
-     "missing_claim_citation"),
-    ("Obsessions are unwanted experiences [1] and compulsions cure OCD.", "missing_claim_citation"),
-    ("Obsessions are unwanted experiences; compulsions are repeated actions [1].", "missing_claim_citation"),
-    (
-        "Obsessions are unwanted experiences [1].\n\n"
-        "Compulsions cure OCD [1].\n\n"
-        "Evidence gap: The selected documents do not support the rest of the question.",
-        "partial_excerpt_mismatch",
-    ),
-    ("Obsessions are unwanted experiences [1].\nFrom general knowledge, compulsions cure OCD [1].",
-     "external_knowledge_disclaimer"),
+@pytest.mark.parametrize(("draft", "expected"), [
+    (claim_draft(("Obsessions are unwanted experiences (e.g. intrusive thoughts).", [1]),
+                 ("They can be distressing.", [1]), ("Compulsions are repeated actions.", [1])), "answered"),
+    (claim_draft(("Compulsions are repeated actions.", [1]), status="partial"), "partial"),
+    (claim_draft(status="insufficient_evidence"), "genuine"),
+    (claim_draft(("Compulsions cure OCD.", [1])), "unsupported_claim"),
+    (claim_draft(("Compulsions are repeated actions.", [1]), ("Compulsions cure OCD.", [1])),
+     "unsupported_claim"),
+    (claim_draft(("unwanted experiences.", [1])), "unsupported_claim"),
+    (claim_draft(("Compulsions are repeated actions.", [99])), "invalid_citations"),
+    (claim_draft(("Compulsions are repeated actions.", [1, 1])), "invalid_claim"),
+    (claim_draft(("Compulsions are repeated actions [1].", [1])), "invalid_claim"),
+    ({"status": "answered", "claims": [{"text": "Compulsions are repeated actions.", "evidence_ids": ["1"]}]},
+     "malformed"),
+    ({"status": "answered", "answer": "Old unstructured answer [1]."}, "malformed"),
 ])
-def test_public_workbook_multi_paragraph_grounding(public, caplog, mode, answer, reason):
+def test_public_workbook_structured_grounding(public, caplog, mode, draft, expected):
     from app.chat.application import GROUNDING_ABSTENTION
+    from app.chat.claims import GAP
 
     app, client, _ = public
     app.state.demo.settings = app.state.demo.settings.model_copy(update={"demo_live_ai": True})
     with pymupdf.open() as document:
         document.new_page().insert_textbox(pymupdf.Rect(50, 50, 540, 450),
-            "Obsessions are unwanted experiences (e.g. Intrusive thoughts). They can be distressing. "
+            "Obsessions are unwanted experiences (e.g. intrusive thoughts). They can be distressing. "
             "Compulsions are repeated actions. They can include checking.")
         workbook = document.tobytes()
     doc = upload(client, workbook).json()["id"]
@@ -360,7 +352,7 @@ def test_public_workbook_multi_paragraph_grounding(public, caplog, mode, answer,
             return provider_response([{"type": "function_call", "name": "search_documents",
                                        "id": "fc_fixture", "call_id": "call_fixture",
                                        "arguments": '{"query":"obsessions and compulsions"}'}])
-        return provider_response(message(json.dumps({"status": "answered", "answer": answer})))
+        return provider_response(message(json.dumps(draft)))
 
     if mode == "agent":
         app.state.agent.client = openai.AsyncOpenAI(api_key="fixture", max_retries=0, http_client=httpx2.AsyncClient(
@@ -371,21 +363,29 @@ def test_public_workbook_multi_paragraph_grounding(public, caplog, mode, answer,
     route = "/api/v1/agent/chat" if mode == "agent" else "/api/v1/chat"
     result = client.post(route, json={"question": "What is OCD?", "document_ids": [doc]},
                          headers={"Origin": ORIGIN})
-    assert result.status_code == 200, result.json()
     expected_sends = 2 if mode == "agent" else 1
     assert len(sends) == expected_sends
-    instructions = sends[-1]["instructions"]
-    assert "Every factual claim needs its own inline citation" in instructions
-    assert "The north entrance opens at eight [1]. The east entrance opens at nine [2]." in instructions
-    assert "- The north entrance has a ramp [1]." in instructions
-    if reason:
-        assert f"grounding_failure reason={reason}" in caplog.text
-        assert answer not in caplog.text
-        assert result.json()["status"] == "insufficient_evidence"
-        assert result.json()["answer"] == GROUNDING_ABSTENTION and result.json()["citations"] == []
+    fmt = sends[-1]["text"]["format"]
+    assert fmt["strict"] and fmt["schema"]["properties"]["claims"]["type"] == "array"
+    assert "Copy a complete, relevant sentence verbatim" in sends[-1]["instructions"]
+    if mode == "agent" and expected == "malformed":
+        assert result.status_code == 503 and "Old unstructured answer" not in result.text
     else:
-        assert result.json()["status"] == "answered" and result.json()["answer"] == answer
-        assert result.json()["citations"][0]["document_id"] == doc
+        assert result.status_code == 200, result.json()
+        data = result.json()
+        if expected in {"answered", "partial"}:
+            assert data["status"] == "answered" and data["citations"][0]["document_id"] == doc
+            assert data["answer"].count("[1]") == len(draft["claims"])
+            assert (GAP in data["answer"]) is (expected == "partial")
+            assert not data["grounding_rejected"]
+        else:
+            assert data["status"] == "insufficient_evidence" and data["citations"] == []
+            assert data["grounding_rejected"] is (expected != "genuine")
+            if expected != "genuine":
+                assert data["answer"] == GROUNDING_ABSTENTION
+                reason = "malformed_claim_response" if expected == "malformed" else expected
+                assert f"grounding_failure reason={reason}" in caplog.text
+            assert "Compulsions cure OCD" not in result.text
     with app.state.demo.store.connect() as db:
         assert db.execute("SELECT actual FROM demo_usage").fetchone()[0] == expected_sends * 16308
 
@@ -413,7 +413,7 @@ def test_public_agent_allows_slow_qdrant_query_within_its_http_timeout(public, m
             return provider_response([{"type": "function_call", "name": "search_documents",
                                        "id": "fc_fixture", "call_id": "call_fixture",
                                        "arguments": '{"query":"garden beds"}'}])
-        return provider_response(message('{"status":"answered","answer":"There are twelve beds [1]."}'))
+        return provider_response(message(json.dumps(claim_draft(("The trial garden has twelve raised beds.", [1])))))
 
     app.state.agent.client = openai.AsyncOpenAI(api_key="fixture", max_retries=0, http_client=httpx2.AsyncClient(
         transport=AsyncGate(httpx2.MockTransport(wire))))

@@ -20,6 +20,8 @@ from app.core.config import Settings
 from app.main import create_app
 from app.retrieval.vectors import VectorError
 
+from test_chat import claim_draft
+
 TOOL_NAMES = {"search_documents", "get_source_chunk", "list_documents", "get_document_page"}
 
 
@@ -164,7 +166,7 @@ def test_sdk_runner_uses_mcp_over_multiple_turns(platform, monkeypatch):
         ("list_documents", {"limit": 2}),
         ("search_documents", {"query": "retention", "top_k": 2, "document_ids": None}),
         ("get_document_page", {**arguments(main), "max_chars": 100}),
-        {"status": "answered", "answer": "The policies specify 30 days [3] and 45 days [2]."},
+        claim_draft(("Retention is 30 days.", [3]), ("Retention is 45 days.", [2])),
     ])
     with TestClient(app) as client:
         response = client.post("/api/v1/agent/chat", json={
@@ -181,7 +183,7 @@ def test_sdk_runner_uses_mcp_over_multiple_turns(platform, monkeypatch):
     assert len(tools) == 3 and all(item.parent.span_id == agent.context.span_id for item in tools)
     assert data["trace_id"] == f"{root.context.trace_id:032x}"
     assert "Compare retention." not in str([item.attributes for item in spans])
-    assert data["status"] == "answered" and data["prompt_version"] == "document_agent_v1"
+    assert data["status"] == "answered" and data["prompt_version"] == "document_claims_v1"
     assert [tool["name"] for tool in data["tools"]] == [
         "list_documents", "search_documents", "get_document_page",
     ]
@@ -298,7 +300,7 @@ def test_fabricated_citations_are_rejected(platform, monkeypatch):
     app, _, main, _, _ = platform
     configure(app, monkeypatch, [
         ("get_document_page", {**arguments(main), "max_chars": 100}),
-        {"status": "answered", "answer": "Injected result [77]."},
+        claim_draft(("Injected result.", [77])),
     ])
     with TestClient(app) as client:
         result = client.post("/api/v1/agent/chat", json={"question": "Retention?"})
@@ -312,7 +314,7 @@ def test_tool_failure_and_missing_evidence(platform, monkeypatch):
     monkeypatch.setattr(app.state.retrieval, "search", lambda *args: (_ for _ in ()).throw(VectorError("private")))
     configure(app, monkeypatch, [
         ("search_documents", {"query": "retention", "top_k": 1, "document_ids": None}),
-        {"status": "answered", "answer": "Invented [1]."},
+        claim_draft(("Invented.", [1])),
     ])
     with TestClient(app) as client:
         result = client.post("/api/v1/agent/chat", json={"question": "Retention?"})
@@ -321,14 +323,14 @@ def test_tool_failure_and_missing_evidence(platform, monkeypatch):
         assert "private" not in result.text
         configure(app, monkeypatch, [
             ("get_document_page", {**arguments(main, 2), "max_chars": 100}),
-            {"status": "insufficient_evidence", "answer": ""},
+            claim_draft(status="insufficient_evidence"),
         ])
         result = client.post("/api/v1/agent/chat", json={"question": "Retention?"})
         assert result.status_code == 200 and result.json()["status"] == "insufficient_evidence"
         configure(app, monkeypatch, [
             ("search_documents", {"query": "retention", "top_k": 1, "document_ids": None}),
             ("get_document_page", {**arguments(main), "max_chars": 25}),
-            {"status": "answered", "answer": "Retention is 30 days [1]."},
+            claim_draft(("Retention is 30 days.", [1])),
         ])
         result = client.post("/api/v1/agent/chat", json={"question": "Retention?"})
         assert result.status_code == 200 and result.json()["status"] == "answered"
@@ -346,7 +348,7 @@ def test_agent_limits(platform, monkeypatch):
         settings.agent_max_tool_calls = 1
         configure(app, monkeypatch, [
             ("list_documents", {"limit": 2}), ("list_documents", {"limit": 2}),
-            {"status": "insufficient_evidence", "answer": ""},
+            claim_draft(status="insufficient_evidence"),
         ])
         result = client.post("/api/v1/agent/chat", json={"question": "Retention?"})
         assert result.status_code == 422 and result.json()["error"]["code"] == "agent_tool_limit"

@@ -54,6 +54,7 @@ class ChatResponse(BaseModel):
     estimated_cost_usd: float | None = None
     rewrite_ms: float = 0
     needs_clarification: bool = False
+    grounding_rejected: bool = False
     outside_document_scope: bool = False
     request_id: str
     trace_id: str | None = None

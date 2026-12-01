@@ -27,6 +27,7 @@ export interface ChatAnswer {
   total_ms?: number
   model?: string
   needs_clarification?: boolean
+  grounding_rejected?: boolean
   outside_document_scope?: boolean
   rewrite_ms?: number
   estimated_cost_usd?: number | null

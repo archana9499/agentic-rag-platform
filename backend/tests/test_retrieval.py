@@ -348,14 +348,16 @@ def test_chat_uses_existing_retrieval_filters_and_provenance(stack, monkeypatch)
     from app.chat.llm import Generation
 
     client, _, _, _ = stack
-    document = upload(client, "cats", None, "Cats are mammals")
+    document = upload(client, "cats", None, "Cats are mammals.")
     other = upload(client, "more-cats", "Cats have whiskers")
     for key in (document, other):
         assert index(client, key).status_code == 200
 
     def generate(prompt_input):
-        assert json.loads(prompt_input)["evidence"] == [{"id": 1, "text": "Cats are mammals"}]
-        return Generation('{"status":"answered","answer":"Cats are mammals [1]."}', "test-model")
+        assert json.loads(prompt_input)["evidence"] == [{"id": 1, "text": "Cats are mammals."}]
+        return Generation(
+            '{"status":"answered","claims":[{"text":"Cats are mammals.","evidence_ids":[1]}]}', "test-model",
+        )
 
     monkeypatch.setattr(client.app.state.chat.llm, "generate", generate)
     response = client.post("/api/v1/chat", json={

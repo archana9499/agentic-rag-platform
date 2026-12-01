@@ -37,14 +37,14 @@ def test_metadata_only_correlation_and_score_attachment(tmp_path, monkeypatch):
     def search(*args):
         with span("query.embedding"):
             return {"results": [{
-                "text": "PRIVATE EXCERPT", "document_id": uuid4(), "filename": "PRIVATE FILENAME",
-                "page_number": 1, "chunk_index": 0, "char_start": 0, "char_end": 15,
+                "text": "PRIVATE EXCERPT.", "document_id": uuid4(), "filename": "PRIVATE FILENAME",
+                "page_number": 1, "chunk_index": 0, "char_start": 0, "char_end": 16,
                 "sha256": "a" * 64, "chunk_size": 100, "chunk_overlap": 10, "score": 0.9,
             }], "configuration": {}, "retrieval_ms": 1}
 
     monkeypatch.setattr(app.state.retrieval, "search", search)
     monkeypatch.setattr(app.state.chat.llm, "generate", lambda _: Generation(
-        '{"status":"answered","answer":"PRIVATE ANSWER [1]."}', "test",
+        '{"status":"answered","claims":[{"text":"PRIVATE EXCERPT.","evidence_ids":[1]}]}', "test",
         {"input_tokens": 10, "output_tokens": 4},
     ))
     with TestClient(app) as client:

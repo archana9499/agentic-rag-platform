@@ -5,7 +5,8 @@ from time import sleep
 import openai
 import httpx2
 
-from app.chat.prompts import FORMATTING, INSTRUCTIONS, OUTPUT_FORMAT, application_answer
+from app.chat.claims import CLAIMS_FORMAT, CLAIMS_INSTRUCTIONS
+from app.chat.prompts import INSTRUCTIONS, OUTPUT_FORMAT, application_answer
 from app.core.config import Settings
 from app.core.luna import GateDenied, MODEL, SyncGate
 from app.core.observability import span, traced
@@ -50,8 +51,9 @@ class LLMService:
 
     @traced("openai.generation", generation=True)
     def generate(self, input_text: str) -> Generation:
-        instructions = INSTRUCTIONS + FORMATTING if application_answer.get() else INSTRUCTIONS
-        return self._generate(input_text, instructions, OUTPUT_FORMAT, self.settings.llm_max_output_tokens)
+        instructions, format_spec = ((CLAIMS_INSTRUCTIONS, CLAIMS_FORMAT) if application_answer.get()
+                                     else (INSTRUCTIONS, OUTPUT_FORMAT))
+        return self._generate(input_text, instructions, format_spec, self.settings.llm_max_output_tokens)
 
     def rewrite(self, input_text: str) -> Generation:
         return self._generate(

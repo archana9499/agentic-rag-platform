@@ -73,7 +73,7 @@ function Answer({ answer, mode, onDetail }: { answer: ChatAnswer; mode: ChatMode
   const usage = answer.token_usage
   const citations = [...answer.citations].sort((a, b) => a.citation_id - b.citation_id)
   return <>
-    {answer.status === 'insufficient_evidence' && <Notice>{answer.outside_document_scope ? 'Outside document scope' : answer.needs_clarification ? 'Clarification needed' : 'Insufficient evidence'}</Notice>}
+    {answer.status === 'insufficient_evidence' && <Notice>{answer.grounding_rejected ? 'Citations could not be verified' : answer.outside_document_scope ? 'Outside document scope' : answer.needs_clarification ? 'Clarification needed' : 'Insufficient evidence'}</Notice>}
     {answer.error && <Notice error>{answer.error.detail}</Notice>}
     {answer.answer && <><MarkdownAnswer text={answer.answer} onCitation={(id) => {
       const row = citationRows.current.get(id)

@@ -3,7 +3,8 @@ from time import perf_counter
 from anyio import to_thread
 
 from app.agentic.service import PROMPT_VERSION
-from app.chat.prompts import VERSION
+from app.chat.claims import CLAIMS_VERSION
+from app.chat.prompts import VERSION, application_answer
 from app.chat.llm import ChatError
 from app.core.observability import token_counts
 from app.retrieval.embeddings import EmbeddingError
@@ -15,7 +16,8 @@ async def execute(mode, settings, observability, standard, agent, body):
     started = perf_counter()
     with observability.request(
         mode, model=settings.llm_model,
-        prompt_version=PROMPT_VERSION if mode == "agent" else VERSION,
+        prompt_version=(CLAIMS_VERSION if application_answer.get() else
+                        PROMPT_VERSION if mode == "agent" else VERSION),
         top_k=body.top_k or (min(settings.chat_top_k, 8) if mode == "agent" else settings.chat_top_k),
         threshold=settings.chat_score_threshold if body.score_threshold is None else body.score_threshold,
     ) as (request_id, trace_id, observation):

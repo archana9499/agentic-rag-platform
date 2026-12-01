@@ -14,8 +14,9 @@ from openai.types.shared import Reasoning
 
 from app.agentic.tools import make_server
 from app.agentic.transport import connect_documents
+from app.chat.claims import CLAIMS_INSTRUCTIONS, CLAIMS_VERSION, ClaimAnswer, render_claims
 from app.chat.llm import ChatError, LLMService
-from app.chat.prompts import FORMATTING, application_answer
+from app.chat.prompts import application_answer
 from app.chat.service import INSUFFICIENT, ModelAnswer, citation_ids
 from app.core.config import Settings
 from app.core.luna import AsyncGate, GateDenied, MODEL
@@ -147,7 +148,8 @@ class AgentService:
         citations = []
         status = "insufficient_evidence"
         error = None
-        grounding_rejection = None
+        claims = {}
+        structured = application_answer.get()
         usage = None
         stage = "setup"
         cause = "none"
@@ -165,10 +167,10 @@ class AgentService:
                     stage = "runner"
                     agent = Agent(
                         name="Document intelligence",
-                        instructions=(PUBLIC_INSTRUCTIONS if settings.public_demo else INSTRUCTIONS)
-                        + (FORMATTING if application_answer.get() else ""),
+                        instructions=CLAIMS_INSTRUCTIONS if structured else
+                        (PUBLIC_INSTRUCTIONS if settings.public_demo else INSTRUCTIONS),
                         model=model,
-                        mcp_servers=[connection], output_type=ModelAnswer,
+                        mcp_servers=[connection], output_type=ClaimAnswer if structured else ModelAnswer,
                         model_settings=ModelSettings(
                             max_tokens=settings.llm_max_output_tokens, temperature=settings.llm_temperature,
                             parallel_tool_calls=False, store=False, truncation="disabled",
@@ -206,9 +208,11 @@ class AgentService:
                         raise ChatError(503, "agent_evidence_unavailable", "Document tools failed before evidence was found.")
                     if not connection.calls:
                         raise ChatError(502, "agent_no_tool_calls", "The agent did not inspect the documents.")
-                    if settings.public_demo and run.final_output.status == "answered":
+                    if not structured and settings.public_demo and run.final_output.status == "answered":
                         raise ChatError(502, "invalid_citations", "The agent answered without usable document evidence.")
-                elif run.final_output.status == "answered":
+                if structured:
+                    claims = render_claims(run.final_output, connection.evidence.values(), scope)
+                elif connection.evidence and run.final_output.status == "answered":
                     ids = citation_ids(run.final_output.answer, len(connection.evidence))
                     citations = [connection.evidence[number] for number in ids]
                     answer = run.final_output.answer.strip()
@@ -218,10 +222,7 @@ class AgentService:
             error = ChatError(504, "agent_timeout", "The agent exceeded its time limit.")
         except ChatError as exc:
             cause = exception_kind(exc)
-            if exc.code == "invalid_citations" and application_answer.get():
-                grounding_rejection = exc.code
-            else:
-                error = exc
+            error = exc
         except Exception as exc:
             cause = exception_kind(exc)
             error = ChatError(503, "agent_unavailable", "The agent or document connection could not complete the request.")
@@ -233,7 +234,6 @@ class AgentService:
                            len(scope or ()), len(connection.evidence) if connection else 0,
                            [(call["name"], call["status"]) for call in calls])
         return {
-            **({"grounding_rejection": grounding_rejection} if grounding_rejection else {}),
             "api_version": "1",
             "conversation_id": conversation_id,
             "status": "failed" if error else status,
@@ -247,7 +247,7 @@ class AgentService:
             "tools": calls,
             "tool_call_count": len(calls),
             "model": settings.llm_model,
-            "prompt_version": PROMPT_VERSION,
+            "prompt_version": CLAIMS_VERSION if structured else PROMPT_VERSION,
             "configuration": {
                 "document_ids": document_ids, "top_k": cap, "score_threshold": minimum,
                 "collection": settings.qdrant_collection, "distance": "cosine",
@@ -262,4 +262,5 @@ class AgentService:
             "generation_ms": getattr(model, "generation_ms", 0.0),
             "total_ms": (perf_counter() - started) * 1000,
             "error": {"code": error.code, "detail": str(error)} if error else None,
+            **claims,
         }, error.status if error else 200
