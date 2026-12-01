@@ -240,18 +240,18 @@ def test_malformed_rewrites_fail_before_retrieval_even_with_a_clear_referent(cha
 
 def test_partial_answer_abstains_from_unsupported_facts(chat):
     client, _, _, generate = chat
-    from app.chat.application import GAP
+    from app.chat.application import GAP, GROUNDING_ABSTENTION
     generate.return_value = generated("The policy requires 30 days [1].\n\n" + GAP)
     body = {"question":"What is the retention period and who enforces it?"}
     response = client.post("/api/v1/chat", json=body)
     assert response.status_code == 200 and GAP in response.json()["answer"]
     generate.return_value = generated("The policy requires 30 days [1]. The board must enforce it.")
     response = client.post("/api/v1/chat", json=body)
-    assert response.status_code == 502 and response.json()["code"] == "incomplete_grounding"
+    assert response.status_code == 200 and response.json()["answer"] == GROUNDING_ABSTENTION
     generate.return_value = generated("The policy requires 30 days [1].\nBeyond the retrieved evidence, the board enforces it [1].")
-    assert client.post("/api/v1/chat", json=body).status_code == 502
+    assert client.post("/api/v1/chat", json=body).json()["answer"] == GROUNDING_ABSTENTION
     generate.return_value = generated("The board enforces it [1].\n\n" + GAP)
-    assert client.post("/api/v1/chat", json=body).status_code == 502
+    assert client.post("/api/v1/chat", json=body).json()["answer"] == GROUNDING_ABSTENTION
 
 
 def test_no_evidence_does_not_call_model(chat):
@@ -267,11 +267,14 @@ def test_no_evidence_does_not_call_model(chat):
 
 @pytest.mark.parametrize("answer", ["Evidence [999].", "Evidence [1, 2].", "No citation.", "Evidence [01]."])
 def test_bad_citations_are_rejected(chat, answer):
+    from app.chat.application import GROUNDING_ABSTENTION
+
     client, _, _, generate = chat
     generate.return_value = generated(answer)
     response = client.post("/api/chat", json={"question": "A question"})
-    assert response.status_code == 502
-    assert response.json()["code"] == "invalid_citations"
+    assert response.status_code == 200
+    assert response.json()["status"] == "insufficient_evidence"
+    assert response.json()["answer"] == GROUNDING_ABSTENTION and not response.json()["citations"]
     assert answer not in response.text
 
 

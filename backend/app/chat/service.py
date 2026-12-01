@@ -119,7 +119,12 @@ class ChatService:
             raise ChatError(502, "llm_invalid_response", "The answer service returned an invalid response.") from None
         if answer.status == "insufficient_evidence":
             return response
-        identifiers = citation_ids(answer.answer, len(sources))
+        try:
+            identifiers = citation_ids(answer.answer, len(sources))
+        except ChatError:
+            if not application_answer.get():
+                raise
+            return {**response, "grounding_rejection": "invalid_citations"}
         return {
             **response, "status": "answered", "answer": answer.answer.strip(),
             "citations": [sources[number - 1] for number in identifiers],

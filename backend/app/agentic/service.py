@@ -147,6 +147,7 @@ class AgentService:
         citations = []
         status = "insufficient_evidence"
         error = None
+        grounding_rejection = None
         usage = None
         stage = "setup"
         cause = "none"
@@ -217,7 +218,10 @@ class AgentService:
             error = ChatError(504, "agent_timeout", "The agent exceeded its time limit.")
         except ChatError as exc:
             cause = exception_kind(exc)
-            error = exc
+            if exc.code == "invalid_citations" and application_answer.get():
+                grounding_rejection = exc.code
+            else:
+                error = exc
         except Exception as exc:
             cause = exception_kind(exc)
             error = ChatError(503, "agent_unavailable", "The agent or document connection could not complete the request.")
@@ -229,6 +233,7 @@ class AgentService:
                            len(scope or ()), len(connection.evidence) if connection else 0,
                            [(call["name"], call["status"]) for call in calls])
         return {
+            **({"grounding_rejection": grounding_rejection} if grounding_rejection else {}),
             "api_version": "1",
             "conversation_id": conversation_id,
             "status": "failed" if error else status,

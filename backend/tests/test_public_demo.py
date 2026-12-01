@@ -242,7 +242,9 @@ def test_public_agent_scoped_search_and_failed_answers_reconcile_known_usage(pub
         transport=AsyncGate(httpx2.MockTransport(async_wire))))
     body = {"question": "How many beds are in the garden?", "document_ids": [sample["id"], other]}
     for route in ("/api/v1/chat", "/api/v1/agent/chat"):
-        assert client.post(route, json=body, headers={"Origin": ORIGIN}).status_code == 503
+        rejected = client.post(route, json=body, headers={"Origin": ORIGIN})
+        assert rejected.status_code == 200
+        assert rejected.json()["status"] == "insufficient_evidence" and rejected.json()["citations"] == []
         result = client.post(route, json=body, headers={"Origin": ORIGIN})
         assert result.status_code == 200, result.json()
         assert result.json()["citations"][0]["document_id"] == sample["id"]
@@ -255,12 +257,12 @@ def test_public_agent_scoped_search_and_failed_answers_reconcile_known_usage(pub
         assert [row[0] for row in db.execute("SELECT actual FROM demo_usage ORDER BY rowid")] == [
             16308, 16308, 32616, 32616,
         ]
-    assert "mode=standard code=invalid_citations usage=known" in caplog.text
-    assert "mode=agent code=invalid_citations usage=known" in caplog.text
+    assert "grounding_failure reason=invalid_citations citation_count=0 mode=standard" in caplog.text
+    assert "grounding_failure reason=invalid_citations citation_count=0 mode=agent" in caplog.text
 
 
 @pytest.mark.parametrize(("failure", "expected_log"), [
-    ("no_sources", "agent_failure_invalid_citations stage=evidence_validation"),
+    ("no_sources", "grounding_failure reason=invalid_citations"),
     ("tool_error", "agent_failure_agent_evidence_unavailable stage=evidence_validation"),
     ("incomplete", "agent_failure_agent_invalid_response stage=runner exception=ModelBehaviorError"),
 ])
@@ -297,7 +299,7 @@ def test_public_agent_failure_diagnostics_and_ledger(public, monkeypatch, caplog
     app.state.agent.client = openai.AsyncOpenAI(api_key="fixture", max_retries=0, http_client=httpx2.AsyncClient(
         transport=AsyncGate(httpx2.MockTransport(wire))))
     result = client.post("/api/v1/agent/chat", json={"question": sensitive}, headers={"Origin": ORIGIN})
-    assert result.status_code == 503 and sensitive not in result.text
+    assert result.status_code == (200 if failure == "no_sources" else 503) and sensitive not in result.text
     assert len(sends) == 2 and sends[1]["tool_choice"] == "none"
     assert expected_log in caplog.text and sensitive not in caplog.text
     if failure == "tool_error":
@@ -308,27 +310,36 @@ def test_public_agent_failure_diagnostics_and_ledger(public, monkeypatch, caplog
         assert db.execute("SELECT actual FROM demo_usage").fetchone()[0] == 32616
 
 
-@pytest.mark.parametrize(("answer", "expected_status", "reason"), [
+@pytest.mark.parametrize("mode", ["standard", "agent"])
+@pytest.mark.parametrize(("answer", "reason"), [
     (
         "### Obsessions and compulsions\n"
         "Obsessions are unwanted experiences (e.g. Intrusive thoughts) [1]. They can be distressing [1].\n\n"
         "- Compulsions are repeated actions. [1] They can include checking. [1]",
-        200, None,
+        None,
     ),
     (
         "Obsessions are unwanted experiences. [1] Compulsions cure OCD.",
-        503, "missing_claim_citation",
+        "missing_claim_citation",
     ),
+    ("Obsessions are unwanted experiences. They can be distressing. [1]", "missing_claim_citation"),
+    ("Obsessions are unwanted experiences. They can be distressing.", "invalid_citations"),
+    ("- Obsessions are unwanted experiences [1].\n- Compulsions are repeated actions.",
+     "missing_claim_citation"),
+    ("Obsessions are unwanted experiences [1] and compulsions cure OCD.", "missing_claim_citation"),
+    ("Obsessions are unwanted experiences; compulsions are repeated actions [1].", "missing_claim_citation"),
     (
         "Obsessions are unwanted experiences [1].\n\n"
         "Compulsions cure OCD [1].\n\n"
         "Evidence gap: The selected documents do not support the rest of the question.",
-        503, "partial_excerpt_mismatch",
+        "partial_excerpt_mismatch",
     ),
     ("Obsessions are unwanted experiences [1].\nFrom general knowledge, compulsions cure OCD [1].",
-     503, "external_knowledge_disclaimer"),
+     "external_knowledge_disclaimer"),
 ])
-def test_public_workbook_agent_multi_paragraph_grounding(public, caplog, answer, expected_status, reason):
+def test_public_workbook_multi_paragraph_grounding(public, caplog, mode, answer, reason):
+    from app.chat.application import GROUNDING_ABSTENTION
+
     app, client, _ = public
     app.state.demo.settings = app.state.demo.settings.model_copy(update={"demo_live_ai": True})
     with pymupdf.open() as document:
@@ -345,25 +356,38 @@ def test_public_workbook_agent_multi_paragraph_grounding(public, caplog, answer,
         if request.url.path.endswith("/input_tokens"):
             return counter()
         sends.append(json.loads(request.content))
-        if len(sends) == 1:
+        if mode == "agent" and len(sends) == 1:
             return provider_response([{"type": "function_call", "name": "search_documents",
                                        "id": "fc_fixture", "call_id": "call_fixture",
                                        "arguments": '{"query":"obsessions and compulsions"}'}])
         return provider_response(message(json.dumps({"status": "answered", "answer": answer})))
 
-    app.state.agent.client = openai.AsyncOpenAI(api_key="fixture", max_retries=0, http_client=httpx2.AsyncClient(
-        transport=AsyncGate(httpx2.MockTransport(wire))))
-    result = client.post("/api/v1/agent/chat", json={"question": "What is OCD?", "document_ids": [doc]},
+    if mode == "agent":
+        app.state.agent.client = openai.AsyncOpenAI(api_key="fixture", max_retries=0, http_client=httpx2.AsyncClient(
+            transport=AsyncGate(httpx2.MockTransport(wire))))
+    else:
+        app.state.chat.llm.client = openai.OpenAI(api_key="fixture", max_retries=0, http_client=httpx2.Client(
+            transport=SyncGate(httpx2.MockTransport(wire))))
+    route = "/api/v1/agent/chat" if mode == "agent" else "/api/v1/chat"
+    result = client.post(route, json={"question": "What is OCD?", "document_ids": [doc]},
                          headers={"Origin": ORIGIN})
-    assert result.status_code == expected_status, result.json()
-    assert len(sends) == 2
+    assert result.status_code == 200, result.json()
+    expected_sends = 2 if mode == "agent" else 1
+    assert len(sends) == expected_sends
+    instructions = sends[-1]["instructions"]
+    assert "Every factual claim needs its own inline citation" in instructions
+    assert "The north entrance opens at eight [1]. The east entrance opens at nine [2]." in instructions
+    assert "- The north entrance has a ramp [1]." in instructions
     if reason:
         assert f"grounding_failure reason={reason}" in caplog.text
         assert answer not in caplog.text
+        assert result.json()["status"] == "insufficient_evidence"
+        assert result.json()["answer"] == GROUNDING_ABSTENTION and result.json()["citations"] == []
     else:
+        assert result.json()["status"] == "answered" and result.json()["answer"] == answer
         assert result.json()["citations"][0]["document_id"] == doc
     with app.state.demo.store.connect() as db:
-        assert db.execute("SELECT actual FROM demo_usage").fetchone()[0] == 32616
+        assert db.execute("SELECT actual FROM demo_usage").fetchone()[0] == expected_sends * 16308
 
 
 def test_public_agent_allows_slow_qdrant_query_within_its_http_timeout(public, monkeypatch, caplog):

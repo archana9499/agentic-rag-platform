@@ -302,9 +302,9 @@ def test_fabricated_citations_are_rejected(platform, monkeypatch):
     ])
     with TestClient(app) as client:
         result = client.post("/api/v1/agent/chat", json={"question": "Retention?"})
-    assert result.status_code == 502, result.text
-    assert result.json()["error"]["code"] == "invalid_citations"
-    assert result.json()["answer"] is None
+    assert result.status_code == 200, result.text
+    assert result.json()["status"] == "insufficient_evidence"
+    assert result.json()["citations"] == [] and "Injected result [77]" not in result.json()["answer"]
 
 
 def test_tool_failure_and_missing_evidence(platform, monkeypatch):

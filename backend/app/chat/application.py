@@ -90,10 +90,14 @@ def usage_metrics(calls: list[Generation]) -> tuple[dict | None, float | None]:
 
 
 GAP = "Evidence gap: The selected documents do not support the rest of the question."
+GROUNDING_ABSTENTION = (
+    "I couldn’t verify a citation for every claim in the answer. "
+    "Try asking about one specific point in the selected documents."
+)
 CITATION_MARKER = r"\[[1-9][0-9]{0,2}\]"
 MARKER = re.compile(CITATION_MARKER)
 POST_PUNCTUATION_MARKERS = re.compile(rf"([.!?;])[ \t]+({CITATION_MARKER}(?:[ \t]*{CITATION_MARKER})*)")
-CLAUSE_BOUNDARY = re.compile(r"(?<=[.!?;])(?<!\b(?i:e\.g\.|i\.e\.))\s+(?=[*_“\"‘']*[A-Z])")
+CLAUSE_BOUNDARY = re.compile(r"(?<=;)\s+|(?<=[.!?])(?<!\b(?i:e\.g\.|i\.e\.))\s+(?=[*_“\"‘']*[A-Z])")
 grounding_logger = logging.getLogger("uvicorn.error.aurora.grounding")
 EXTERNAL = re.compile(
     r"\b(?:beyond (?:the )?(?:retrieved|provided|available) evidence|"
@@ -119,22 +123,16 @@ def grounding_failure(answer: str, citations: list[dict]) -> str | None:
         # Bind post-punctuation markers to the preceding claim before finding clause boundaries.
         content = POST_PUNCTUATION_MARKERS.sub(r" \2\1", content)
         for clause in CLAUSE_BOUNDARY.split(content):
-            ids = [int(marker[1:-1]) for marker in MARKER.findall(clause)]
+            markers = list(MARKER.finditer(clause))
             claim = " ".join(MARKER.sub("", clause).split()).strip(" *_\"“”.'!?")
-            if not claim or not ids:
+            if not claim or not markers or clause[markers[-1].end():].strip(" \t.!?;\"'”’*_"):
                 return "missing_claim_citation"
+            ids = [int(marker[0][1:-1]) for marker in markers]
             if any(number not in sources for number in ids):
                 return "citation_not_mapped"
             if partial and not any(claim in " ".join(sources[number].split()) for number in ids):
                 return "partial_excerpt_mismatch"
     return None
-
-
-def check_grounding(answer: str, citations: list[dict]) -> None:
-    """Fail closed on missing claim markers or supplementary content in a stated evidence gap."""
-    if reason := grounding_failure(answer, citations):
-        grounding_logger.warning("grounding_failure reason=%s citation_count=%d", reason, len(citations))
-        raise ChatError(502, "incomplete_grounding", "The answer could not be verified against its document citations.")
 
 
 async def execute_application(mode, state, body):
@@ -212,8 +210,13 @@ async def _execute_application(mode, state, body):
                for field in ("citations", "evidence", "ranked_evidence", "initial_search_evidence")
                for item in result.get(field, [])):
             raise ChatError(502, "invalid_source_scope", "The answer service returned evidence outside the selected scope.")
+    reason = result.pop("grounding_rejection", None)
     if result["status"] == "answered":
-        check_grounding(result["answer"], result["citations"])
+        reason = grounding_failure(result["answer"], result["citations"])
+    if reason:
+        grounding_logger.warning("grounding_failure reason=%s citation_count=%d mode=%s",
+                                 reason, len(result["citations"]), mode)
+        result.update(status="insufficient_evidence", answer=GROUNDING_ABSTENTION, citations=[])
     if result.get("generation_ms") or result.get("token_usage") is not None:
         calls.append(Generation("", result["model"], result.get("token_usage"), result.get("usage_complete", True)))
     usage, cost = usage_metrics(calls)
